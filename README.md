@@ -1,33 +1,8 @@
-# Twitcher
+# Isskkra
 
-бот для твича. смотрит стрим, читает чат, иногда отвечает если к нему обратились
+AI-бот для Twitch-чата. Смотрит стрим, читает сообщения и отвечает в контексте того, что происходит в эфире.
 
-по сути это искра (@isskkra) — сидит в чате, шарит контекст стрима, помнит всякое. конфиг на nix, модель через openai agents
-
-## что внутри
-
-- твич чат (читает / пишет)
-- кадры и аудио со стрима
-- транскрипция
-- память
-- personality / промпты / compaction
-- всё крутится через event bus и провайдеры
-
-## стек
-
-python 3.12+, uv, nix-конфиг, prometheus/grafana если надо
-
-как поднять: [SETUP.md](SETUP.md)
-
-## структура
-
-```
-app/
-  core/       # bus, cache, filters, config
-  feature/    # ai_bot, extract, transcribe, memory, ...
-config/       # nix: providers, modules, tools, prompts
-monitoring/   # prometheus + grafana
-```
+Как запустить — [SETUP.md](SETUP.md).
 
 ## Roadmap
 - [x] Base architecture
@@ -49,4 +24,4 @@ monitoring/   # prometheus + grafana
 - [ ] Some way to persist event state across restarts
 - [ ] Make sending and anything that bot interacts with as a action but not event. Needed to provide proper response to model if something goes wrong
 - [ ] Migrate to other logging tool that supports tracing for entire runs (Tempo)
-- [ ] Add OpenTelemetry, Loki & Tempo support (or Sentry?)
+- [ ] Add OpenTelemetry, Loki & Tempo support
