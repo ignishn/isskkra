@@ -1,0 +1,333 @@
+from typing import Literal
+
+from pydantic import Field
+
+from app.core.domain import CommandEndpoint, EventFilter, EventProvider
+from app.core.model import ConfigModel
+from app.feature.ai_bot.domain import AiBot, SessionStorage
+from app.feature.encode.domain import EventsEncoder
+from app.feature.extract.domain import StreamExtractor
+from app.feature.memory.domain import MemoryStore
+from app.feature.tool.domain import ToolServer
+from app.feature.transcribe.domain import Transcriptor
+
+
+class Config(ConfigModel):
+  class Providers(ConfigModel):
+    class Twitch(ConfigModel):
+      impl: EventProvider
+      client_id: str
+      client_secret: str
+      auth_scope: list[str]
+      bot_id: str
+      owner_id: str
+      sub: str
+      sub_id: str
+      allowed_emotes: list[str]
+      enable_username_response_healing: bool = False
+
+    class AiBot(ConfigModel):
+      impl: EventProvider
+      match_regex: str
+      instruction: str
+      cooldown: int = 30
+
+    class Compacter(ConfigModel):
+      impl: EventProvider
+      max_events: int
+
+    class Transcription(ConfigModel):
+      impl: EventProvider
+      url: str
+
+    class Frames(ConfigModel):
+      class Descriptor(ConfigModel):
+        enabled: bool = False
+        detail: str = "low"
+
+      impl: EventProvider
+      url: str
+      quality: str
+      fps: float
+      descriptor: Descriptor
+
+    class VideoSegments(ConfigModel):
+      class Descriptor(ConfigModel):
+        enabled: bool = False
+
+      impl: EventProvider
+      url: str
+      segment_size: float
+      quality: str
+      descriptor: Descriptor
+
+    class AudioSegments(ConfigModel):
+      class Descriptor(ConfigModel):
+        enabled: bool = False
+
+      impl: EventProvider
+      url: str
+      segment_size: float
+      descriptor: Descriptor
+      codec: str = "ogg"
+
+    impl: list[EventProvider]
+    twitch: Twitch
+    compacter: Compacter
+    transcription: Transcription
+    ai_bot: AiBot
+    frames: Frames
+    video_segments: VideoSegments
+    audio_segments: AudioSegments
+
+  class Modules(ConfigModel):
+    class AiBot(ConfigModel):
+      class Params(ConfigModel):
+        class Features(ConfigModel):
+          class Modality(ConfigModel):
+            text: bool = True
+            image: bool = False
+            audio: bool = False
+            video: bool = False
+
+          class Memory(ConfigModel):
+            class Prefetch(ConfigModel):
+              enabled: bool = False
+              context_limit: int = 10
+              context_offset: int = 0
+
+            class Save(ConfigModel):
+              enabled: bool = False
+              context_limit: int = 10
+              context_offset: int = 0
+
+            prefetch: Prefetch = Field(default_factory=Prefetch)
+            save: Save = Field(default_factory=Save)
+            search_limit: int = 10
+
+          class Context(ConfigModel):
+            enabled: bool = False
+            limit: int = 0
+
+          class Session(ConfigModel):
+            enabled: bool = False
+            session_id: str | None = None
+
+          tools: list[ToolServer] = []
+          max_tool_calls: int = 10
+          mcp_servers: list[str] = []
+          context: Context = Context()
+          memory: Memory = Memory()
+          modality: Modality = Modality()
+          allowed_send_events: list[str] = []
+          session: Session = Session()
+
+        class Settings(ConfigModel):
+          class Cache(ConfigModel):
+            class Policy(ConfigModel):
+              cache_every_event: int = 1
+            enabled: bool = False
+            type: str = "ephemeral"
+            policy: Policy = Policy()
+
+          class Reasoning(ConfigModel):
+            effort: str | None = None
+
+          temperature: float | None = None
+          top_p: float | None = None
+          seed: int | None = None
+          max_tokens: int | None = None
+          cache: Cache = Cache()
+          reasoning: Reasoning = Field(default_factory=Reasoning)
+
+        agent_name: str
+        workflow_name: str
+        api_key: str
+        base_url: str
+        model: str
+        extra_body: dict = {}
+        system_prompt: str
+        settings: Settings = Settings()
+        features: Features = Features()
+
+      class Tracing(ConfigModel):
+        api_key: str | None = None
+        include_sensitive_data: bool = False
+
+      impl: AiBot
+      tracing: Tracing
+      response: Params
+      safety_check: Params
+      compaction: Params
+      frame_descriptor: Params
+      audio_descriptor: Params
+      addressing_detector: Params
+
+    class Extractor(ConfigModel):
+      impl: StreamExtractor
+
+    class Transcriptor(ConfigModel):
+      class Assemblyai(ConfigModel):
+        api_key: str
+        base_url: str
+
+      class Vosk(ConfigModel):
+        base_url: str
+
+      class Wlk(ConfigModel):
+        base_url: str
+        model: str
+
+      class OpenAI(ConfigModel):
+        api_key: str
+        base_url: str
+        model: str
+
+      class Yandex(ConfigModel):
+        api_key: str
+
+      class Elevenlabs(ConfigModel):
+        api_key: str
+
+      class Speechmatics(ConfigModel):
+        api_key: str
+
+      class GeminiLive(ConfigModel):
+        api_key: str
+        model: str
+        system_instructions: str
+
+      class Timeout(ConfigModel):
+        seconds: int
+        restart_delay: int
+
+      impl: Transcriptor
+      sample_rate: int
+      assemblyai: Assemblyai
+      vosk: Vosk
+      wlk: Wlk
+      openai: OpenAI
+      yandex: Yandex
+      elevenlabs: Elevenlabs
+      speechmatics: Speechmatics
+      gemini_live: GeminiLive
+      timeout: Timeout
+
+    class Memory(ConfigModel):
+      class VectorDb(ConfigModel):
+        provider: str
+        host: str
+        port: int
+        collection_name: str
+        embedding_dims: int
+
+      class Llm(ConfigModel):
+        model: str
+        temperature: float
+        max_tokens: int
+        provider: str
+        base_url: str
+        api_key: str
+        prompt: str
+
+      class Embedding(ConfigModel):
+        model: str
+        provider: str
+        base_url: str
+        api_key: str
+
+      class Simple(ConfigModel):
+        file_path: str
+
+      impl: MemoryStore
+      vectordb: VectorDb
+      llm: Llm
+      embedding: Embedding
+      simple: Simple
+
+    class ContextEncoder(ConfigModel):
+      impl: EventsEncoder
+
+    class SessionStorage(ConfigModel):
+      impl: SessionStorage
+    class Compacter(ConfigModel):
+      max_turns: int
+      turns_offset: int
+
+    ai_bot: AiBot
+    extractor: Extractor
+    transcriptor: Transcriptor
+    memory: Memory
+    context_encoder: ContextEncoder
+    compacter: Compacter
+    session_storage: SessionStorage
+
+  class Filters(ConfigModel):
+    class Banwords(ConfigModel):
+      words: list[str]
+      words_regex: list[str]
+      redacted_text: str
+      fallback_text: str
+
+    class AiSafety(ConfigModel):
+      instruction: str
+
+    impl: list[EventFilter]
+    banwords: Banwords
+    ai_safety: AiSafety
+
+  class Tools(ConfigModel):
+    class ToolServerDescription(ConfigModel):
+      impl: ToolServer
+      description: str
+      tool_type: Literal["http", "sse", "local", "func"] = "func"
+      url: str | None = None
+      headers: dict | None = None
+      timeout: int = 10
+      requires_approval: bool = False
+      allowed_tools: list[str] | None = None
+      denied_tools: list[str] | None = None
+
+    class SendEvent(ToolServerDescription):
+      class AllowedEvent(ConfigModel):
+        class Cooldown(ConfigModel):
+          seconds: int
+          error_description: str
+
+        name: str
+        description: str
+        cooldown: Cooldown | None = None
+
+      allowed_events: list[AllowedEvent] = []
+      cooldown: AllowedEvent.Cooldown
+
+    class MemorySearch(ToolServerDescription):
+      limit: int
+
+    class MemoryAdd(ToolServerDescription):
+      pass
+
+    impl: list[ToolServer]
+    remote: list[str]
+    knowledge_search: MemorySearch
+    knowledge_add: MemoryAdd
+    send_event: SendEvent
+
+  class Commands(ConfigModel):
+    class Pasta(ConfigModel):
+      impl: CommandEndpoint
+      min_participants: int
+      max_participants: int
+      max_age: int
+      cooldown: int
+      chance: float = 1
+
+    impl: list[CommandEndpoint]
+    pasta: Pasta
+
+  providers: Providers
+  modules: Modules
+  filters: Filters
+  tools: Tools
+  commands: Commands
+  channel: str | None = None

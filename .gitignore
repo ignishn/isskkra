@@ -1,0 +1,13 @@
+secrets.yml
+.tio.tokens.json
+__pycache__
+user_token.json
+secrets.nix
+memories.txt
+*.log
+generated
+build
+.mypy_cache
+.ruff_cache
+.env
+.DS_Store

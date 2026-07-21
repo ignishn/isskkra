@@ -1,0 +1,26 @@
+{
+	"python.analysis.typeCheckingMode": "basic",
+	"editor.tabCompletion": "on",
+	"python.analysis.autoImportCompletions": true,
+	"python.analysis.includeAliasesFromUserFiles": true,
+	"python.analysis.indexing": true,
+	"editor.tabSize": 2,
+	"[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+		"editor.formatOnSave": true,
+		"editor.wordBasedSuggestions": "off",
+		"editor.insertSpaces": true,
+		"editor.codeActionsOnSave": {
+			"source.organizeImports": "explicit",
+			"source.unusedImports": "explicit",
+			"source.fixAll": "explicit"
+		}
+	},
+	"python.analysis.fixAll": [
+		"source.unusedImports",
+	],
+	"autopep8.args": [
+		"--indent-size=2"
+	],
+	"discord.enabled": true
+}

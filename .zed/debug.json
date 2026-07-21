@@ -1,0 +1,8 @@
+[
+  {
+    "label": "Debug App",
+    "adapter": "Debugpy",
+    "request": "launch",
+    "program": "app.main"
+  }
+]

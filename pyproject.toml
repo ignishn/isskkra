@@ -1,0 +1,71 @@
+[project]
+name = "twitcher"
+version = "0.1.0"
+requires-python = ">=3.12"
+description = "Add your description here"
+dependencies = [
+  "discord-py",
+  "twitchapi",
+  "requests",
+  "pandas",
+  "pyyaml",
+  "streamlink",
+  "openai-agents",
+  "toon_format",
+  "pydantic",
+  "assemblyai",
+  "mem0ai",
+  "ollama",
+  "reactivex",
+  "loguru",
+  "aiofiles",
+  "grpcio-tools",
+  "poetry",
+  "grpcio",
+  "prometheus-client>=0.23.1",
+  "sqlalchemy[asyncio]>=2.0.45",
+  "aiosqlite>=0.22.1",
+  "elevenlabs>=2.34.0",
+  "pydub>=0.25.1",
+  "speechmatics-rt>=0.5.3",
+  "google-genai>=1.62.0",
+  "watchfiles>=1.1.1",
+]
+
+[dependency-groups]
+dev = [
+  "debugpy>=1.8.19",
+  "pytest",
+  "pytest-asyncio>=1.3.0",
+  "ruff",
+  "ty>=0.0.11",
+]
+
+[build-system]
+requires = ["uv_build >= 0.9.21"]
+build-backend = "uv_build"
+
+[project.scripts]
+main = "app.main:main"
+
+[tool.uv]
+package = true
+exclude-newer = "7 days"
+
+[tool.uv.build-backend]
+module-root = "."
+module-name = []
+
+[tool.ruff]
+line-length = 80
+indent-width = 2
+target-version = "py312"
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pytest]
+asyncio_mode="auto"
+
+[tool.pyright]
+extraPaths = ["generated"]

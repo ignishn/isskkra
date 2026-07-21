@@ -1,0 +1,29 @@
+services:
+  devcontainer:
+    build:
+      context: ..
+      dockerfile: ./.devcontainer/Dockerfile
+      target: devcontainer
+      args:
+        USERNAME: vscode
+    environment:
+      HTTP_PROXY: http://192.168.0.101:4080
+      HTTPS_PROXY: http://192.168.0.101:4080
+      NO_PROXY: localhost
+      PYTHONPYCACHEPREFIX: "${HOME}/.cache/Python"
+    network_mode: host
+    volumes:
+      - ..:/workspaces/twitcher:cached
+      - supermaven:/home/vscode/.supermaven
+    user: vscode
+    working_dir: /workspaces/twitcher
+    command: >
+      sh -c "
+        sudo /nix/var/nix/profiles/default/bin/nix-daemon &
+        exec /bin/bash
+      "
+    stdin_open: true
+    tty: true
+
+volumes:
+  supermaven:

@@ -1,0 +1,18 @@
+[
+  {
+    "label": "Run App",
+    "command": "uv",
+    "args": ["run", "main"],
+    "use_new_terminal": false
+  },
+  {
+    "label": "Run $ZED_FILE",
+    "command": "uv",
+    "args": ["run", "$ZED_FILE"],
+    "use_new_terminal": true
+  },
+  {
+    "label": "Generate Yandex STT",
+    "command": "./scripts/generate_yandex_stt.sh"
+  }
+]

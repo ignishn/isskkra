@@ -1,0 +1,9 @@
+{
+  "terminal": {
+    "env": {
+      "VIRTUAL_ENV_DISABLE_PROMPT": "1",
+      "PYTHONPATH": "generated",
+      "PYTHONCACHEPREFIX": "/tmp/pycache",
+    },
+  },
+}
