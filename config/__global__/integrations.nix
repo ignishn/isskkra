@@ -71,6 +71,10 @@ rec {
       base_url = "https://generativelanguage.googleapis.com/v1beta/openai/";
       api_key = secrets.integrations.ai_providers.aistudio.api_key;
     };
+    llama_cpp = {
+      base_url = "http://127.0.0.1:8080/v1";
+      api_key = "not-needed";
+    };
   };
   models = {
     kimi-k2-5 = ai_providers.openrouter // {
@@ -191,6 +195,24 @@ rec {
     };
     deepseek-v3-2 = ai_providers.openrouter // {
       model = "deepseek/deepseek-v3.2";
+    };
+    qwen-3-5-2b = ai_providers.llama_cpp // {
+      model = "qwen3.5-2b";
+      features = {
+        modality = {
+          text = true;
+          image = true;
+        };
+      };
+    };
+    qwen-3-5-4b = ai_providers.llama_cpp // {
+      model = "qwen3.5-4b";
+      features = {
+        modality = {
+          text = true;
+          image = true;
+        };
+      };
     };
   };
 }

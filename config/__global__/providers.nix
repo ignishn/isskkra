@@ -19,13 +19,26 @@ rec {
       You should respond ONLY if it responds to you or asks you.
       Don't add user nickname with @ at the start.
     '';
-    cooldown = 30;
+    cooldown = 15;
+    spontaneous = {
+      enabled = true;
+      min_interval = 60;
+      max_interval = 120;
+      only_when_online = true;
+      min_new_events = 3;
+      instruction = ''
+        React ONLY to the very latest event that just arrived (within the last 5-8 seconds: the newest audio transcription or newest chat message) — never comment on older speech, frames, or chat topics from 10+ seconds ago.
+        Write one short, natural Twitch chat reaction on strictly one topic as a regular viewer; do not use the '!!!' TTS prefix on spontaneous comments.
+        If your comment reacts to a specific viewer's chat message, you MUST pass its exact id in replies_to_id; omit replies_to_id ONLY when reacting directly to the streamer's speech or video.
+        If the latest event isn't worth reacting to, stay silent and do not call send_event.
+      '';
+    };
   };
 
   audio_segments = {
     impl = "app.feature.extract.data.audio_segments_provider.AudioSegmentsProvider";
     url = "https://twitch.tv/fra3a";
-    segment_size = 10.0;
+    segment_size = 5.0;
     descriptor = {
       enabled = true;
     };

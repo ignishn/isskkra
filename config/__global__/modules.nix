@@ -21,7 +21,7 @@
       };
       settings = {
         max_tokens = 5000;
-        temperature = 0.4;
+        temperature = 0.75;
         top_p = 0.95;
         cache = {
           enabled = true;
@@ -30,7 +30,7 @@
           };
         };
         reasoning = {
-          effort = "medium";
+          effort = "low";
         };
       };
       features = {
@@ -58,27 +58,44 @@
       };
       system_prompt = import ./prompts/response.nix { inherit filters; };
     };
-    safety_check = integrations.models.qwen-2-5 // {
+    safety_check = lib.recursiveUpdate integrations.models.qwen-3-5-4b {
       agent_name = "Safety Checker";
       workflow_name = "Safety Check";
+      extra_body = {
+        chat_template_kwargs = {
+          enable_thinking = false;
+        };
+      };
       settings = {
         max_tokens = 1;
+        temperature = 0.0;
       };
       system_prompt = import ./prompts/safety_check.nix { inherit filters; };
     };
-    compaction = integrations.models.gemini-3-flash // {
+    compaction = lib.recursiveUpdate integrations.models.gemini-3-flash {
       agent_name = "compacter";
       workflow_name = "Compact";
       settings = {
-        max_tokens = 1000;
-        temperature = 0.5;
+        max_tokens = 2000;
+        temperature = 0.3;
         top_p = 0.95;
+        reasoning = {
+          effort = "low";
+        };
+      };
+      features = {
+        context.enabled = false;
       };
       system_prompt = import ./prompts/compaction.nix { };
     };
-    frame_descriptor = integrations.models.ministral-3 // {
+    frame_descriptor = lib.recursiveUpdate integrations.models.qwen-3-5-4b {
       agent_name = "Frame descriptor";
       workflow_name = "Frame Description";
+      extra_body = {
+        chat_template_kwargs = {
+          enable_thinking = false;
+        };
+      };
       system_prompt = import ./prompts/frame_descriptor.nix { };
     };
     audio_descriptor = lib.recursiveUpdate integrations.models.gemini-2-5-flash-lite {
@@ -86,17 +103,26 @@
       workflow_name = "Audio Description";
       system_prompt = import ./prompts/audio_descriptor.nix { };
       settings = {
-        max_tokens = 400;
+        max_tokens = 150;
+        temperature = 0.0;
       };
     };
-    addressing_detector = integrations.models.qwen-2-5 // {
+    addressing_detector = lib.recursiveUpdate integrations.models.qwen-3-5-4b {
       agent_name = "Addressing detector";
       workflow_name = "Addressing Detection";
+      extra_body = {
+        chat_template_kwargs = {
+          enable_thinking = false;
+        };
+      };
+      settings = {
+        max_tokens = 80;
+        temperature = 0.0;
+      };
       features = {
-        max_tokens = 3;
         context = {
-          enabled = true;
-          limit = 1;
+          enabled = false;
+          limit = 0;
         };
       };
       system_prompt = import ./prompts/addressing_detector.nix { };
@@ -165,7 +191,7 @@
       embedding_dims = 768;
     };
     llm = rec {
-      base_model = integrations.models.llama-3-3-70b;
+      base_model = integrations.models.qwen-3-5-4b;
       base_url = base_model.base_url;
       api_key = base_model.api_key;
       model = base_model.model;
