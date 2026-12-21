@@ -28,6 +28,16 @@ from app.core.model import (
 )
 
 
+def heal_reply_username(message: str, *usernames: str | None) -> str:
+  names = [name.strip() for name in usernames if name and name.strip()]
+  if not names:
+    return message.lstrip()
+  alt = "|".join(re.escape(name) for name in dict.fromkeys(names))
+  pattern = rf"^(?:\s*@?(?:{alt})(?:[\s,:;—–-]+|$))+"
+  healed = re.sub(pattern, "", message, flags=re.IGNORECASE).lstrip()
+  return healed or message.lstrip()
+
+
 class TwitchAPIStreamProvider(EventProvider):
   @override
   async def run(self, bus: EventBus):
@@ -94,7 +104,7 @@ class _TwitchChat:
           self.sub_user_id, self.on_offline
         ),
         self.eventsub.listen_stream_online(
-          self.sub_user_id, self.on_offline
+          self.sub_user_id, self.on_online
         ),
         self.eventsub.listen_channel_update_v2(
           self.sub_user_id, self.on_channel_update
@@ -195,16 +205,17 @@ class _TwitchChat:
 
   async def send_response(self, event: TwitchEvent.SendMessage):
     if event.replies_to_id is not None:
-      original_message = self.chat_messages[event.replies_to_id]
+      original_message = self.chat_messages.get(event.replies_to_id)
       if original_message is None:
         logger.warning(f"Message with id {event.replies_to_id} does not exist")
         return
-      message = event.message
+      message = event.message.replace("!!!", "").lstrip()
       if self.bus.context.config.providers.twitch.enable_username_response_healing:
-        if message.startswith(original_message.user.name):
-          message = message.replace(original_message.user.name, "", 1)
-      if event.replies_to_id is not None:
-        message = message.replace("!!!", "")
+        message = heal_reply_username(
+          message,
+          original_message.user.name,
+          getattr(original_message.user, "display_name", None),
+        )
       await original_message.reply(message)
     else:
       await self.chat.send_message(self.room, event.message)
