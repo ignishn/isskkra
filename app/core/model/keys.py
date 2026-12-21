@@ -54,6 +54,16 @@ class Config(ConfigModel):
       impl: EventProvider
       max_events: int
 
+    class MemoryConsolidator(ConfigModel):
+      impl: EventProvider
+      enabled: bool = True
+      batch_messages: int = 25
+      min_idle_messages: int = 6
+      idle_seconds: int = 180
+      cooldown_seconds: float = 30.0
+      reflect_every_n_episodes: int = 5
+      max_active_facts_per_entity: int = 12
+
     class Transcription(ConfigModel):
       impl: EventProvider
       url: str
@@ -92,6 +102,7 @@ class Config(ConfigModel):
     impl: list[EventProvider]
     twitch: Twitch
     compacter: Compacter
+    memory_consolidator: MemoryConsolidator | None = None
     transcription: Transcription
     ai_bot: AiBot
     frames: Frames
@@ -180,6 +191,7 @@ class Config(ConfigModel):
       frame_descriptor: Params
       audio_descriptor: Params
       addressing_detector: Params
+      memory_consolidator: Params | None = None
 
     class Extractor(ConfigModel):
       impl: StreamExtractor
@@ -232,36 +244,23 @@ class Config(ConfigModel):
       timeout: Timeout
 
     class Memory(ConfigModel):
-      class VectorDb(ConfigModel):
-        provider: str
-        host: str
-        port: int
-        collection_name: str
-        embedding_dims: int
-
-      class Llm(ConfigModel):
-        model: str
-        temperature: float
-        max_tokens: int
-        provider: str
-        base_url: str
-        api_key: str
-        prompt: str
-
       class Embedding(ConfigModel):
-        model: str
-        provider: str
-        base_url: str
-        api_key: str
+        model: str = ""
+        provider: str = "none"
+        base_url: str = ""
+        api_key: str = ""
+        dims: int | None = None
 
-      class Simple(ConfigModel):
-        file_path: str
+      class Sqlite(ConfigModel):
+        db_path: str = "storage/memory.sqlite"
+        recent_episodes_limit: int = 2
+        max_facts_in_profile: int = 5
+        dedup_cosine_threshold: float = 0.90
+        rrf_k: int = 60
 
       impl: MemoryStore
-      vectordb: VectorDb
-      llm: Llm
       embedding: Embedding
-      simple: Simple
+      sqlite: Sqlite = Field(default_factory=Sqlite)
 
     class ContextEncoder(ConfigModel):
       impl: EventsEncoder

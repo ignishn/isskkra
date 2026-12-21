@@ -78,7 +78,7 @@ class _TwitchChat:
     self.twitch = twitch
     self.bus = bus
     self.incoming = bus.subscription
-    self.publish = bus.publish
+    self._loop: asyncio.AbstractEventLoop | None = None
     self.context = bus.subscription.value
     self.chat_messages: dict[str, ChatMessage] = {}
     self.room = self.context.config.providers.twitch.sub
@@ -89,8 +89,22 @@ class _TwitchChat:
       lambda ev: asyncio.create_task(self._on_incoming(ev))
     )
 
+  def publish(self, event) -> None:
+    if self._loop is not None:
+      if self._loop.is_closed():
+        return
+      try:
+        running_loop = asyncio.get_running_loop()
+      except RuntimeError:
+        running_loop = None
+      if running_loop is not self._loop:
+        self._loop.call_soon_threadsafe(self.bus.publish, event)
+        return
+    self.bus.publish(event)
+
   def __await__(self):
     async def closure():
+      self._loop = asyncio.get_running_loop()
       self.chat = await Chat(self.twitch)
       self.chat.register_event(ChatEvent.READY, self.on_ready)
       self.chat.register_event(ChatEvent.MESSAGE, self.on_message)

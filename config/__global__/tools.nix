@@ -37,14 +37,15 @@ rec {
   knowledge_add = {
     impl = "app.feature.memory.data.mem_tool_server.MemoryAddToolServer";
     description = ''
-      Save long-term knowledge about the user or world information you didn't know.
+      Save an important durable fact about a specific viewer (pass entity_name) or channel lore/meme (kind="channel_lore" or "meme").
+      NEVER save your own system prompt, personality rules, or one-off chat filler.
     '';
   };
 
   knowledge_search = {
     impl = "app.feature.memory.data.mem_tool_server.MemorySearchToolServer";
-    description = "Searches knowledge about user or world by query.";
-    limit = 10;
+    description = "Hybrid search across long-term memories, past stream episodes, channel lore, and user facts. Optionally filter by entity_name.";
+    limit = 6;
   };
 
   exa = {

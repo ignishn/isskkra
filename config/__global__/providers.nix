@@ -5,6 +5,7 @@ rec {
     # transcription.impl
     "app.core.data.commands_event_provider.CommandsEventProvider"
     compacter.impl
+    memory_consolidator.impl
     ai_bot.impl
     frames.impl
     # video_segments.impl
@@ -100,5 +101,16 @@ rec {
     impl = "app.feature.compact.data.CompactionProvider";
     max_events = 200;
     event_offset = 5;
+  };
+
+  memory_consolidator = {
+    impl = "app.feature.memory.data.MemoryConsolidationProvider";
+    enabled = true;
+    batch_messages = 25;
+    min_idle_messages = 6;
+    idle_seconds = 180;
+    cooldown_seconds = 30.0;
+    reflect_every_n_episodes = 5;
+    max_active_facts_per_entity = 12;
   };
 }

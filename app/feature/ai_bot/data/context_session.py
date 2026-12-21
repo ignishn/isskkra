@@ -8,6 +8,8 @@ from app.feature.ai_bot.domain import AiBot
 from app.feature.ai_bot.model import AiBotEvent
 from app.feature.encode.model import Message
 
+_EPHEMERAL_TOOL_NAMES = frozenset({"knowledge_search"})
+
 
 class ContextSession(SessionABC):
   def __init__(self, bus: EventBus, filter: Callable[[StreamEvent], bool]):
@@ -25,10 +27,35 @@ class ContextSession(SessionABC):
 
   @override
   async def add_items(self, items: list[TResponseInputItem]) -> None:
-    logger.debug(f"Adding items to context session: {items}")
+    ephemeral_call_ids = {
+      item["call_id"]
+      for item in items
+      if (
+        isinstance(item, dict)
+        and item.get("type") == "function_call"
+        and item.get("name") in _EPHEMERAL_TOOL_NAMES
+        and isinstance(item.get("call_id"), str)
+      )
+    }
+    logger.debug(
+      f"Adding {len(items)} items to context session "
+      f"(redacted={len(ephemeral_call_ids)})"
+    )
     for item in items:
+      stored_item = (
+        {
+          **item,
+          "output": "(ephemeral memory search result omitted from session history)",
+        }
+        if (
+          isinstance(item, dict)
+          and item.get("type") == "function_call_output"
+          and item.get("call_id") in ephemeral_call_ids
+        )
+        else item
+      )
       event = AiBotEvent.AiTurn()
-      event.options.extras[AiBot] = item
+      event.options.extras[AiBot] = stored_item
       event.options.ai_generated = True
       self._bus.publish(event)
 

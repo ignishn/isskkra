@@ -11,3 +11,7 @@ build
 .ruff_cache
 .env
 .DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+storage/

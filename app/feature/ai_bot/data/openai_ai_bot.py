@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from inspect import signature
 from typing import Any, override
@@ -39,10 +40,14 @@ from app.feature.ai_bot.data.context_session import ContextSession
 from app.feature.ai_bot.domain import AiBot
 from app.feature.ai_bot.model import AiBotEvent, AiBotRequest, AiBotResponse
 from app.feature.encode.domain import EventsEncoder
-from app.feature.encode.model import BaseContent, Message
+from app.feature.encode.model import BaseContent, Message, TextContent
+from app.feature.memory.data.memory_consolidation_provider import _SERVICE_BOTS
 from app.feature.memory.domain import MemoryStore
+from app.feature.memory.model import MemoryContextPacket
 from app.feature.tool.domain import ToolServer
 from app.feature.tool.model import ToolDescription
+
+_MENTION_RE = re.compile(r"@([A-Za-zА-Яа-яЁё0-9_]{2,32})")
 
 ai_bot_respond_time = gauge(
   "ai_bot_respond_time",
@@ -74,6 +79,10 @@ ai_bot_request_cost_total = counter(
   "Total AI bot request cost by currency",
   labelnames=["workflow_name", "currency"],
 )
+
+
+def _is_memory_consolidation_workflow(workflow_name: str) -> bool:
+  return workflow_name in ("MemoryConsolidation", "Memory Consolidation")
 
 
 class OpenAIBot(AiBot):
@@ -119,7 +128,7 @@ class OpenAIBot(AiBot):
       memory = await self._prefetch_memory(state, request)
       session = await self._load_session(bus, state)
       agent = self._build_agent(state, request, client, tools, mcp_servers)
-      encoder_kwargs = self._build_encoder_kwargs(state, request, memory)
+      encoder_kwargs = self._build_encoder_kwargs(state, request)
       events = self._collect_context_events(state)
       inputs = self._encode_inputs(
         state,
@@ -127,14 +136,27 @@ class OpenAIBot(AiBot):
         events,
         previous_events,
         encoder_kwargs,
+        memory=memory if session is None else None,
       )
       # self._apply_input_cache_policy(state, inputs)
-      result = await self._run_agent(state, agent, inputs, session)
+      result = await self._run_agent(
+        state,
+        agent,
+        inputs,
+        session,
+        memory=memory if session is not None else None,
+      )
       await self._store_previous_events(bus, state, events, result)
 
       response = AiBotResponse(output=result.final_output)
       self._schedule_memory_save(state, result)
-      logger.info(f"Response from AI Bot: {response}")
+      if _is_memory_consolidation_workflow(state.workflow_name):
+        logger.info(
+          f"Response from AI Bot ({state.workflow_name}): "
+          f"{type(result.final_output).__name__}"
+        )
+      else:
+        logger.info(f"Response from AI Bot: {response}")
       return response
     finally:
       await self._cleanup_mcp_servers(mcp_servers)
@@ -191,6 +213,9 @@ class OpenAIBot(AiBot):
         logger.info(f"Connected to MCP server {mcp_server.name}")
 
   def _build_openai_client(self, state: RunState) -> AsyncOpenAI:
+    async def log_request(request: Request) -> None:
+      await self._log_request(request, state.workflow_name)
+
     async def log_response(response: Response) -> None:
       await self._log_response(response, state.workflow_name)
 
@@ -199,7 +224,7 @@ class OpenAIBot(AiBot):
       base_url=state.params.base_url,
       http_client=AsyncClient(
         event_hooks={
-          "request": [self._log_request],
+          "request": [log_request],
           "response": [log_response],
         }
       ),
@@ -209,29 +234,101 @@ class OpenAIBot(AiBot):
     self,
     state: RunState,
     request: AiBotRequest,
-  ) -> list[Any]:
+  ) -> MemoryContextPacket:
     prefetch = state.params.features.memory.prefetch
     if not prefetch.enabled or not request.instructions:
-      return []
+      return MemoryContextPacket()
 
     offset_raw = prefetch.context_offset
     offset = -offset_raw if offset_raw > 0 else None
-    events = list(state.context.event_queue)[-(prefetch.context_limit + offset_raw):offset]
-    memory_query = str(
-      [event for event in events if not event.__metadata__.is_system]
+    events = list(state.context.event_queue)[
+      -(prefetch.context_limit + offset_raw):offset
+    ]
+
+    author: str | None = (
+      request.user_id.strip().lstrip("@")
+      if request.user_id and request.user_id.strip()
+      else None
     )
+    author_lower = author.lower() if author else None
+    priority_mentions: dict[str, str] = {}
+    fallback_mentions: dict[str, str] = {}
+    author_query_parts: list[str] = []
+    other_query_parts: list[str] = []
+
+    def add_mention(raw_name: str | None, *, priority: bool) -> None:
+      if not raw_name:
+        return
+      clean = raw_name.strip().lstrip("@")
+      low = clean.lower()
+      if (
+        not clean
+        or low == "isskkra"
+        or low in _SERVICE_BOTS
+        or (author_lower is not None and low == author_lower)
+      ):
+        return
+      (priority_mentions if priority else fallback_mentions).setdefault(low, clean)
+
+    ordered_events: list[StreamEvent] = []
+    seen_event_keys: set[Any] = set()
+    for ev in [state.context.event, *reversed(events)]:
+      if ev is None:
+        continue
+      ev_key = ev.event_id or id(ev)
+      if ev_key in seen_event_keys:
+        continue
+      seen_event_keys.add(ev_key)
+      ordered_events.append(ev)
+
+    for ev in ordered_events:
+      if ev.__metadata__.is_system or ev.options.ai_generated:
+        continue
+      msg = ev.as_message()
+      if msg is not None:
+        lower_author = msg.author.strip().lower()
+        if lower_author in _SERVICE_BOTS or lower_author == "isskkra":
+          continue
+        if author is None:
+          author = msg.author.strip().lstrip("@")
+          author_lower = author.lower()
+        is_target_author = lower_author == author_lower
+        if not is_target_author:
+          add_mention(msg.author, priority=False)
+        replies_to = getattr(ev, "replies_to", None)
+        if replies_to is not None and getattr(replies_to, "author", None):
+          add_mention(replies_to.author, priority=is_target_author)
+        for m in _MENTION_RE.findall(msg.message):
+          add_mention(m, priority=is_target_author)
+        target_list = author_query_parts if is_target_author else other_query_parts
+        if msg.message not in target_list:
+          target_list.append(msg.message)
+      else:
+        text_val = getattr(ev, "text", None)
+        if isinstance(text_val, str) and text_val.strip():
+          cleaned_text = text_val.strip()
+          if cleaned_text not in other_query_parts:
+            other_query_parts.append(cleaned_text)
+
+    merged_mentions = dict(priority_mentions)
+    for low, clean in fallback_mentions.items():
+      merged_mentions.setdefault(low, clean)
+    mentioned = list(merged_mentions.values())[:4]
+    query_parts = [*author_query_parts, *other_query_parts]
+    clean_query = " ".join(query_parts[:4]).strip()
 
     try:
-      memory = await state.memory_store.search(
+      packet = await state.memory_store.build_context_packet(
         state.context,
-        query=memory_query,
-        limit=state.params.features.memory.search_limit,
+        author=author,
+        mentioned_names=mentioned,
+        query=clean_query,
+        recall_limit=state.params.features.memory.search_limit,
       )
+      return packet
     except Exception as error:
       logger.error(f"Failed to fetch memory: {error}")
-      return []
-
-    return memory[:state.params.features.memory.search_limit]
+      return MemoryContextPacket()
 
   async def _load_session(
     self,
@@ -289,26 +386,34 @@ class OpenAIBot(AiBot):
     self,
     state: RunState,
     request: AiBotRequest,
-    memory: list[Any],
   ) -> dict[str, str]:
     kwargs: dict[str, str] = {}
-
-    if state.params.features.memory.prefetch.enabled:
-      memory_json = "\n".join(
-        str(
-          item.model_dump(
-            exclude={"id", "created_at"},
-            exclude_defaults=True,
-          )
-        )
-        for item in memory
-      )
-      kwargs["memory"] = memory_json
 
     if request.instructions and not isinstance(request.instructions, list):
       kwargs["instructions"] = request.instructions
 
     return kwargs
+
+  def _memory_to_transient_items(
+    self,
+    state: RunState,
+    memory: MemoryContextPacket | None,
+  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not state.params.features.memory.prefetch.enabled or memory is None:
+      return [], []
+    stable_items: list[dict[str, Any]] = []
+    dynamic_items: list[dict[str, Any]] = []
+    stable_block = memory.format_stable_block()
+    if stable_block:
+      stable_items.append(
+        Message(role="user", content=[TextContent(text=stable_block)]).model_dump()
+      )
+    dynamic_block = memory.format_dynamic_block()
+    if dynamic_block:
+      dynamic_items.append(
+        Message(role="user", content=[TextContent(text=dynamic_block)]).model_dump()
+      )
+    return stable_items, dynamic_items
 
   def _collect_context_events(self, state: RunState) -> list[StreamEvent]:
     if not state.params.features.context.enabled:
@@ -326,16 +431,21 @@ class OpenAIBot(AiBot):
     events: list[StreamEvent],
     previous_events: list[StreamEvent] | None,
     encoder_kwargs: dict[str, str],
+    memory: MemoryContextPacket | None = None,
   ) -> list[Message | TResponseInputItem]:
     logger.info(f"Events: {list(map(lambda e: e.options, events))}")
     filtered_inputs = list(filter(lambda e: self._filter_event(state.params.features, e), events))
-    inputs = list(map(lambda e: e.options.extras[AiBot], filtered_inputs))
-    inputs = inputs + state.context_encoder.encode(
+    inputs: list[Message | TResponseInputItem] = list(
+      map(lambda e: e.options.extras[AiBot], filtered_inputs)
+    )
+    stable_items, dynamic_items = self._memory_to_transient_items(state, memory)
+    tail_kwargs = state.context_encoder.encode(
       [],
       include_fitler=None,
       previous_events=previous_events,
       **encoder_kwargs,
     )
+    inputs = [*stable_items, *inputs, *dynamic_items, *tail_kwargs]
 
     if isinstance(request.instructions, list):
       return inputs + request.instructions
@@ -364,8 +474,34 @@ class OpenAIBot(AiBot):
     agent: Agent,
     inputs: list[Message | TResponseInputItem],
     session: SessionABC | None,
+    memory: MemoryContextPacket | None = None,
   ) -> RunResult:
-    logger.debug(f"Inputs: {inputs}")
+    logger.debug(
+      f"Running agent={state.params.agent_name} inputs={len(inputs)} "
+      f"has_memory={bool(memory and not memory.is_empty())}"
+    )
+    stable_items, dynamic_items = self._memory_to_transient_items(state, memory)
+
+    session_input_callback = None
+    if session is not None and (stable_items or dynamic_items):
+      def _inject_transient_memory(
+        history: list[TResponseInputItem],
+        new_input: list[TResponseInputItem],
+      ) -> list[TResponseInputItem]:
+        return [*stable_items, *history, *dynamic_items, *new_input]
+
+      session_input_callback = _inject_transient_memory
+
+    has_memory_surface = (
+      state.params.features.memory.prefetch.enabled
+      or any(
+        getattr(t, "name", None) in ("knowledge_search", "knowledge_add")
+        for t in (agent.tools or [])
+      )
+    )
+    include_sensitive_data = (
+      False if has_memory_surface else state.tracing.include_sensitive_data
+    )
 
     try:
       return await Runner.run(
@@ -373,9 +509,11 @@ class OpenAIBot(AiBot):
         input=[model.model_dump() if isinstance(model, Message) else model for model in inputs],
         max_turns=state.params.features.max_tool_calls,
         run_config=RunConfig(
+          tracing_disabled=not bool(state.tracing.api_key),
           tracing=TracingConfig(api_key=state.tracing.api_key),
-          trace_include_sensitive_data=state.tracing.include_sensitive_data,
+          trace_include_sensitive_data=include_sensitive_data,
           workflow_name=state.params.workflow_name,
+          session_input_callback=session_input_callback,
         ),
         session=session,
       )
@@ -406,12 +544,19 @@ class OpenAIBot(AiBot):
       return
 
     save_context = self._build_memory_save_context(state, result)
-    asyncio.create_task(
-      state.memory_store.add_from_messages(
-        state.context,
-        data=str(save_context),
-      )
-    )
+    if not save_context:
+      return
+
+    async def _run_save() -> None:
+      try:
+        await state.memory_store.add_from_messages(
+          state.context,
+          data="\n".join(str(x) for x in save_context),
+        )
+      except Exception:
+        logger.exception("Background memory save failed")
+
+    asyncio.create_task(_run_save())
 
   async def _cleanup_mcp_servers(self, mcp_servers: list[MCPServer]) -> None:
     for mcp_server in mcp_servers:
@@ -475,26 +620,44 @@ class OpenAIBot(AiBot):
     #   return True
     return False
 
-  async def _log_request(self, request: Request) -> None:
+  async def _log_request(self, request: Request, workflow_name: str = "") -> None:
+    if _is_memory_consolidation_workflow(workflow_name):
+      logger.trace(
+        f"OpenAI Request ({workflow_name}): {request.url} bytes={len(request.content)}"
+      )
+      return
+    body = request.content.decode(errors="replace")
+    body = re.sub(
+      r"<(untrusted_(?:channel_memory|turn_memory|memory_search_result))>.*?</\1>",
+      r"<\1>[redacted]</\1>",
+      body,
+      flags=re.DOTALL,
+    )
     message = f"""
     OpenAI Request:
     {request.url}
     {request.headers}
 
-    {request.content.decode()}
+    {body}
     """
     logger.trace(message)
 
   async def _log_response(self, response: Response, workflow_name: str) -> None:
     await response.aread()
-    message = f"""
-    OpenAI Response:
-    {response.url}
-    {response.headers}
+    if _is_memory_consolidation_workflow(workflow_name):
+      logger.trace(
+        f"OpenAI Response ({workflow_name}): {response.url} "
+        f"status={response.status_code} bytes={len(response.content)}"
+      )
+    else:
+      message = f"""
+      OpenAI Response:
+      {response.url}
+      {response.headers}
 
-    {response.content.decode()}
-    """
-    logger.trace(message)
+      {response.content.decode(errors="replace")}
+      """
+      logger.trace(message)
     self._collect_metrics(response, workflow_name)
 
   def _collect_metrics(self, response: Response, workflow_name: str) -> None:
@@ -654,7 +817,12 @@ class OpenAIBot(AiBot):
         logger.exception(f"Tool {description.name} failed")
         raise
 
-      logger.info(f"Tool {description.name} result: {result}")
+      if description.name == "knowledge_search":
+        logger.info(
+          f"Tool {description.name} returned {len(str(result))} chars"
+        )
+      else:
+        logger.info(f"Tool {description.name} result: {result}")
       return result
 
     wrapper.__signature__ = tool_signature.replace(parameters=params)
@@ -678,18 +846,35 @@ class OpenAIBot(AiBot):
     self,
     state: RunState,
     result: Any,
-  ) -> list[Any]:
+  ) -> list[str]:
     save_settings = state.params.features.memory.save
-    content = result.input
-    relevant_content = content[
-      -(save_settings.context_limit + save_settings.context_offset):
-      -save_settings.context_offset
-    ]
-    save_context = [
-      item.get("content", [])[-1].get("text", "None")
-      for item in relevant_content
-    ]
-    save_context.append(result.final_output)
+    content = result.input if isinstance(result.input, list) else []
+    offset = save_settings.context_offset
+    end = -offset if offset > 0 else None
+    start = -(save_settings.context_limit + offset)
+    relevant_content = content[start:end]
+
+    save_context: list[str] = []
+    for item in relevant_content:
+      if not isinstance(item, dict):
+        continue
+      parts = item.get("content")
+      text: str | None = None
+      if isinstance(parts, list) and parts:
+        last_part = parts[-1]
+        if isinstance(last_part, dict) and isinstance(last_part.get("text"), str):
+          text = last_part["text"].strip()
+      elif isinstance(parts, str):
+        text = parts.strip()
+      if (
+        text
+        and "<untrusted_channel_memory>" not in text
+        and "<untrusted_turn_memory>" not in text
+      ):
+        save_context.append(text)
+
+    if isinstance(result.final_output, str) and result.final_output.strip():
+      save_context.append(result.final_output.strip())
     return save_context
 
   def _build_remote_mcp_params(

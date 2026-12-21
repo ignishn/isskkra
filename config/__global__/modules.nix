@@ -11,7 +11,7 @@
     impl = "app.feature.ai_bot.data.openai_ai_bot.OpenAIBot";
     tracing = {
       api_key = secrets.modules.ai_bot.tracing.api_key;
-      include_sensitive_data = true;
+      include_sensitive_data = false;
     };
     response = lib.recursiveUpdate integrations.models.gemini-3-flash {
       agent_name = "responser";
@@ -40,14 +40,14 @@
         # Not using context here because it is handled by the session
         context.enabled = false;
         memory = {
-          search_limit = 3;
+          search_limit = 5;
           prefetch = {
-            enabled = false;
-            context_limit = 5;
+            enabled = true;
+            context_limit = 6;
             context_offset = 0;
           };
           save = {
-            enabled = true;
+            enabled = false;
             context_limit = 2;
             context_offset = 0;
           };
@@ -127,6 +127,27 @@
       };
       system_prompt = import ./prompts/addressing_detector.nix { };
     };
+    memory_consolidator = lib.recursiveUpdate integrations.models.gemini-3-flash {
+      agent_name = "Memory Consolidator";
+      workflow_name = "MemoryConsolidation";
+      settings = {
+        max_tokens = 2000;
+        temperature = 0.1;
+        reasoning = {
+          effort = "low";
+        };
+      };
+      features = {
+        context = {
+          enabled = false;
+          limit = 0;
+        };
+        session = {
+          enabled = false;
+        };
+      };
+      system_prompt = import ./prompts/memory_consolidator.nix { };
+    };
   };
 
   extractor = {
@@ -182,32 +203,20 @@
   };
 
   memory = {
-    impl = "app.feature.memory.data.Mem0MemoryStore";
-    vectordb = {
-      host = integrations.hosts.main.qdrant.host;
-      port = integrations.hosts.main.qdrant.port;
-      provider = "qdrant";
-      collection_name = "stream_memories";
-      embedding_dims = 768;
-    };
-    llm = rec {
-      base_model = integrations.models.qwen-3-5-4b;
-      base_url = base_model.base_url;
-      api_key = base_model.api_key;
-      model = base_model.model;
-      provider = "openai";
-      prompt = import ./prompts/memory.nix { };
-      temperature = 0;
-      max_tokens = 2000;
+    impl = "app.feature.memory.data.SqliteMemoryStore";
+    sqlite = {
+      db_path = "storage/memory.sqlite";
+      recent_episodes_limit = 2;
+      max_facts_in_profile = 5;
+      dedup_cosine_threshold = 0.90;
+      rrf_k = 60;
     };
     embedding = {
-      base_url = integrations.hosts.main.ollama;
-      api_key = integrations.ai_providers.ollama.api_key;
-      provider = "ollama";
-      model = "nomic-embed-text";
-    };
-    simple = {
-      file_path = "memories.txt";
+      base_url = integrations.ai_providers.aistudio.base_url;
+      api_key = integrations.ai_providers.aistudio.api_key;
+      provider = "gemini";
+      model = "gemini-embedding-001";
+      dims = 768;
     };
   };
 

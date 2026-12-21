@@ -273,6 +273,7 @@ class AiBotProvider(EventProvider):
         request=AiBotRequest(
           params=context.config.modules.ai_bot.response,
           instructions=reply_instruction,
+          user_id=event.author,
         ),
       )
     self._reset_spontaneous_timer()

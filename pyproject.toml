@@ -14,7 +14,6 @@ dependencies = [
   "toon_format",
   "pydantic",
   "assemblyai",
-  "mem0ai",
   "ollama",
   "reactivex",
   "loguru",

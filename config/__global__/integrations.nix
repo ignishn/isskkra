@@ -4,10 +4,6 @@ rec {
     main = {
       ip = secrets.integrations.hosts.main.ip;
       ollama = secrets.integrations.hosts.main.ollama;
-      qdrant = {
-        host = secrets.integrations.hosts.main.qdrant.host;
-        port = secrets.integrations.hosts.main.qdrant.port;
-      };
       vosk = secrets.integrations.hosts.main.vosk;
       openai_transcriptor = secrets.integrations.hosts.main.openai_transcriptor;
       wlk = secrets.integrations.hosts.main.wlk;

@@ -3,7 +3,7 @@ from typing import Callable, override
 
 from loguru import logger
 
-from app.core.model import Modality, StreamContext, StreamEvent
+from app.core.model import Modality, StreamEvent
 from app.feature.encode.domain import EventsEncoder
 from app.feature.encode.model import (
   AudioContent,
@@ -29,7 +29,10 @@ class EventsEncoderImpl(EventsEncoder):
     events = self._filtered(events, include_fitler)
     encoded_events = [self._encode_message(event) for event in events]
     if kwargs:
-      logger.info(f"Encoding kwargs: {kwargs}")
+      logger.info(
+        f"Encoding kwargs keys={list(kwargs.keys())} "
+        f"chars={sum(len(str(v)) for v in kwargs.values())}"
+      )
       kwargs_str = "\n\n".join(f"{k}: {v}" for k, v in kwargs.items())
       encoded_events.append(Message(role="user", content=[TextContent(text=kwargs_str)]))
     return encoded_events

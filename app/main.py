@@ -43,8 +43,13 @@ async def async_main() -> None:
       initial_context = create_context(config_provider, cache, sub)
       bus = EventBusImpl(initial_context, main_filter)
       provider_registry = ProviderRegistryImpl()
-      with bus:
-        await provider_registry.run(bus)
+      try:
+        with bus:
+          await provider_registry.run(bus)
+      finally:
+        close_fn = getattr(initial_context.config.modules.memory.impl, "close", None)
+        if callable(close_fn):
+          await close_fn()
 
     async with asyncio.TaskGroup() as tg:
       for sub in config_provider.get_subscriptions():
