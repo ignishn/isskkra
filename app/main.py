@@ -13,6 +13,7 @@ from app.core.data.cache_impl import (
   SerializableCache,
 )
 from app.core.data.event_bus_impl import EventBusImpl
+from app.core.data.event_queue_store import JsonlEventQueueStore
 from app.core.data.filter.filter_registry import FilterRegistry
 from app.core.model import BaseDbModel, Cache, EventQueue, StreamContext
 from app.core.monitoring import start_monitoring_server
@@ -51,10 +52,17 @@ async def async_main() -> None:
 
 
 def create_context(config_provider: ConfigProvider, cache: Cache, sub: str):
+  config = config_provider.get_for_subscription(sub)
+  channel = config.providers.twitch.sub
+  max_events = config.providers.compacter.max_events
+  store = JsonlEventQueueStore(
+    path=Path("storage") / sub / f"{channel}_events.jsonl",
+    max_size=max_events,
+  )
   return StreamContext(
     _config_getter=lambda: config_provider.get_for_subscription(sub),
     cache=cache,
-    event_queue=EventQueue(max_size=100),
+    event_queue=EventQueue(max_size=max_events, store=store),
   )
 
 

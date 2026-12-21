@@ -21,6 +21,7 @@ class EventBusImpl(EventBus):
     self._incoming: Subject[StreamEvent] = subject or Subject()
     self._outgoing: BehaviorSubject[StreamContext] = BehaviorSubject(context)
     self._context: StreamContext = deepcopy(context)
+    self._context.event_queue = context.event_queue
     self._actions: list[Action] = []
     self._filter = filter
     self._lock = asyncio.Lock()

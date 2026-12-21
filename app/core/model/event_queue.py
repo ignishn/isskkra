@@ -1,6 +1,6 @@
 from asyncio import Lock
 from collections import defaultdict
-from typing import Callable, Optional, Type, TypeVar
+from typing import Callable, Optional, Protocol, Type, TypeVar
 
 from loguru import logger
 
@@ -14,9 +14,22 @@ time_histogram = histogram(
 )
 
 
+class EventQueueStore(Protocol):
+  def load(self) -> list[StreamEvent]: ...
+  def append(self, event: StreamEvent) -> None: ...
+  def rewrite(self, events: list[StreamEvent]) -> None: ...
+  def maybe_compact(self, events: list[StreamEvent]) -> None: ...
+
+
 class EventQueue:
-  def __init__(self, max_size: int, max_same_type_size: int = 0):
-    self._events: list[StreamEvent] = []
+  def __init__(
+    self,
+    max_size: int,
+    max_same_type_size: int = 0,
+    store: EventQueueStore | None = None,
+  ):
+    self._store = store
+    self._events: list[StreamEvent] = store.load() if store is not None else []
     self.max_size = max_size
     self.max_same_type_size = max_same_type_size
     self._lock = Lock()
@@ -39,23 +52,31 @@ class EventQueue:
   async def append(self, event: StreamEvent):
     async with self._lock:
       metadata = event.__metadata__
+      rewrote = False
       if metadata.overrides_previous:
         self._events = self._cleared_previous()
+        rewrote = True
       self._events.append(event)
+      if self._store is not None:
+        if rewrote:
+          self._store.rewrite(self._events)
+        else:
+          self._store.append(event)
+          self._store.maybe_compact(self._events)
       logger.info(f"Added event: {event}")
       logger.info(f"Current events are: {self._events}")
 
   def _cleared_previous(self):
     filtered_events = []
+    type_counts: dict[type, int] = defaultdict(int)
     for event_index in range(len(self._events) - 1, -1, -1):
       event = self._events[event_index]
       metadata = event.__metadata__
-      type_counts = defaultdict(int)
       event_type = type(event)
-      less_max_count = (
-        metadata.max_count and type_counts[event_type] < metadata.max_count
-      )
-      if less_max_count or not metadata.compactable:
+      if metadata.max_count is not None:
+        if type_counts[event_type] < metadata.max_count:
+          filtered_events.append(event)
+      elif not metadata.compactable:
         filtered_events.append(event)
       type_counts[event_type] += 1
     return list(reversed(filtered_events))
