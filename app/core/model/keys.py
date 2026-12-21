@@ -27,10 +27,28 @@ class Config(ConfigModel):
       enable_username_response_healing: bool = False
 
     class AiBot(ConfigModel):
+      class Spontaneous(ConfigModel):
+        enabled: bool = False
+        min_interval: int = 60
+        max_interval: int = 120
+        only_when_online: bool = True
+        min_new_events: int = 3
+        instruction: str = (
+          "React ONLY to the most recent events from the last 15-20 seconds "
+          "(latest audio/transcription, latest frame description, or latest chat messages) — "
+          "never comment on older frames or chat topics from 1+ minutes ago. "
+          "Write one short, natural Twitch chat comment on strictly one topic as a regular viewer; "
+          "do not use the '!!!' TTS prefix on spontaneous comments. "
+          "If your comment reacts to a specific viewer's chat message, you MUST pass its exact id in replies_to_id; "
+          "omit replies_to_id ONLY when reacting directly to the streamer's speech or video. "
+          "If nothing interesting happened in the last 20 seconds, stay silent and do not call send_event."
+        )
+
       impl: EventProvider
       match_regex: str
       instruction: str
       cooldown: int = 30
+      spontaneous: Spontaneous = Field(default_factory=Spontaneous)
 
     class Compacter(ConfigModel):
       impl: EventProvider
@@ -300,6 +318,8 @@ class Config(ConfigModel):
 
       allowed_events: list[AllowedEvent] = []
       cooldown: AllowedEvent.Cooldown
+      max_queued: int = 1
+      queue_delay_seconds: int = 5
 
     class MemorySearch(ToolServerDescription):
       limit: int
