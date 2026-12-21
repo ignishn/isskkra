@@ -261,6 +261,8 @@ class OpenAIBot(AiBot):
     tools: list[Tool],
     mcp_servers: list[MCPServer],
   ) -> Agent:
+    has_tools = bool(tools or mcp_servers)
+    reasoning_effort = state.params.settings.reasoning.effort
     return Agent(
       name=state.params.agent_name,
       instructions=state.params.system_prompt,
@@ -272,11 +274,9 @@ class OpenAIBot(AiBot):
       model_settings=ModelSettings(
         max_tokens=state.params.settings.max_tokens,
         extra_body=state.params.extra_body,
-        tool_choice="auto",
+        tool_choice="auto" if has_tools else None,
         temperature=state.params.settings.temperature,
-        reasoning=Reasoning(
-          effort=state.params.settings.reasoning.effort
-        ),
+        reasoning=Reasoning(effort=reasoning_effort) if reasoning_effort is not None else None,
         top_p=state.params.settings.top_p,
         extra_args=self._build_model_extra_args(state),
       ),
