@@ -6,6 +6,13 @@ from app.feature.ai_bot.model import AiBotRequest
 
 
 class AiSafetyFilter(EventFilter):
+  def _extract_text(self, event: StreamEvent) -> str:
+    for attr in ("message", "text", "description", "summary"):
+      val = getattr(event, attr, None)
+      if isinstance(val, str) and val.strip():
+        return val
+    return str(event)
+
   async def filter(
     self, bus: EventBus, context: StreamContext, event: StreamEvent
   ) -> StreamEvent | None:
@@ -16,7 +23,7 @@ class AiSafetyFilter(EventFilter):
     response = await ai_bot.run(
       bus,
       AiBotRequest(
-        instructions=instruction.format(str(event)),
+        instructions=instruction.format(self._extract_text(event)),
         params=context.config.modules.ai_bot.safety_check,
       ),
     )
