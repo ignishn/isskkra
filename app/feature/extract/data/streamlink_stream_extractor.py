@@ -70,8 +70,9 @@ class StreamlinkStreamExtractor(StreamExtractor):
       output_pattern = os.path.join(temp_dir, f"%03d.{extension}")
       cmd = (
         f"streamlink --stdout {shlex.quote(url)} audio_only "
-        "--twitch-low-latency --loglevel warning | "
-        "ffmpeg -fflags nobuffer -flags low_delay -i pipe:0 "
+        "--twitch-low-latency --hls-live-edge 1 --loglevel warning | "
+        "ffmpeg -fflags nobuffer -flags low_delay "
+        "-analyzeduration 500000 -probesize 32768 -i pipe:0 "
         f"-vn -c:a {audio_codec} -b:a {bitrate} "
         f"-f segment -segment_time {chunk_size_seconds} -segment_format {extension} "
         f"-reset_timestamps 1 {shlex.quote(output_pattern)}"
@@ -87,28 +88,34 @@ class StreamlinkStreamExtractor(StreamExtractor):
 
       while True:
         file_path = os.path.join(temp_dir, f"{segment_index:03d}.{extension}")
+        next_file_path = os.path.join(
+          temp_dir, f"{segment_index + 1:03d}.{extension}"
+        )
 
-        while not os.path.exists(file_path):
+        # Wait until ffmpeg starts the next segment (meaning current segment is closed and flushed).
+        while not os.path.exists(next_file_path):
+          if proc.returncode is not None:
+            break
+          await asyncio.sleep(0.05)
+
+        if not os.path.exists(file_path):
           if proc.returncode is not None:
             return
-          await asyncio.sleep(0.1)
-
-        # Wait until file size stabilizes to ensure a valid audio segment.
-        last_size = -1
-        stable_checks = 0
-        while stable_checks < 2:
-          size = os.path.getsize(file_path)
-          if size == last_size and size > 0:
-            stable_checks += 1
-          else:
-            stable_checks = 0
-            last_size = size
-          await asyncio.sleep(0.2)
+          await asyncio.sleep(0.05)
+          continue
 
         with open(file_path, "rb") as f:
           data = f.read()
           if data:
             outgoing.on_next(data)
+
+        try:
+          os.unlink(file_path)
+        except OSError:
+          pass
+
+        if proc.returncode is not None and not os.path.exists(next_file_path):
+          return
 
         segment_index += 1
 

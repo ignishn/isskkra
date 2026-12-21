@@ -7,7 +7,14 @@ from .speechmatics import SpeechmaticsTranscriptor
 from .timeout import TimeoutTranscriptor
 from .vosk import VoskTranscriptor
 from .wlk import WlkTranscriptor
-from .yandex_stt import YandexSttTranscriptor
+
+
+def __getattr__(name: str):
+  if name == "YandexSttTranscriptor":
+    from .yandex_stt import YandexSttTranscriptor
+
+    return YandexSttTranscriptor
+  raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
   "AssemblyAiTranscriptor",
