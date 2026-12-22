@@ -35,7 +35,7 @@
       };
       features = {
         tools = tools.impl;
-        max_tool_calls = 3;
+        max_tool_calls = 4;
         mcp_servers = tools.remote;
         # Not using context here because it is handled by the session
         context.enabled = false;
@@ -228,5 +228,28 @@
 
   context_encoder = {
     impl = "app.feature.encode.data.events_encoder_impl.EventsEncoderImpl";
+  };
+
+  sandbox = {
+    impl = "app.feature.sandbox.data.SandboxManager";
+    enabled = true;
+    runner = "vibe"; # "vibe" | "opencode"
+    image = "isskkra-sandbox:latest";
+    memory_limit = "4g";
+    cpu_limit = 2.0;
+    pids_limit = 256;
+    shm_size = "2g";
+    novnc_port = 0; # 0 = auto-allocate loopback port per subscription (null disables)
+    upstream_proxy = secrets.modules.sandbox.upstream_proxy or null;
+    task_timeout_seconds = 180;
+    max_turns = 25;
+    cooldown_seconds = 5;
+    disk_quota_mb = 2048;
+    stop_container_on_shutdown = false;
+    llm = {
+      base_url = integrations.models.gemini-3-flash.base_url;
+      api_key = integrations.models.gemini-3-flash.api_key;
+      model = integrations.models.gemini-3-flash.model;
+    };
   };
 }

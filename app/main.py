@@ -17,6 +17,7 @@ from app.core.data.event_queue_store import JsonlEventQueueStore
 from app.core.data.filter.filter_registry import FilterRegistry
 from app.core.model import BaseDbModel, Cache, EventQueue, StreamContext
 from app.core.monitoring import start_monitoring_server
+from app.feature.sandbox.data import SandboxRuntimeCache
 
 logger.remove(0)
 logger.add(
@@ -47,9 +48,20 @@ async def async_main() -> None:
         with bus:
           await provider_registry.run(bus)
       finally:
-        close_fn = getattr(initial_context.config.modules.memory.impl, "close", None)
-        if callable(close_fn):
-          await close_fn()
+        try:
+          async with cache.get(
+            SandboxRuntimeCache, default=SandboxRuntimeCache
+          ) as holder:
+            if holder.manager is not None:
+              await holder.manager.close()
+        except Exception:
+          logger.exception("Failed to close sandbox manager")
+        try:
+          close_fn = getattr(initial_context.config.modules.memory.impl, "close", None)
+          if callable(close_fn):
+            await close_fn()
+        except Exception:
+          logger.exception("Failed to close memory store")
 
     async with asyncio.TaskGroup() as tg:
       for sub in config_provider.get_subscriptions():

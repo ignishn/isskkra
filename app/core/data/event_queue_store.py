@@ -17,6 +17,8 @@ def _class_path(cls: type) -> str:
 
 
 def _should_persist(event: StreamEvent) -> bool:
+  if event.__metadata__.platform == "sandbox":
+    return False
   return isinstance(event.__metadata__.modality, Modality.Text)
 
 

@@ -3,6 +3,9 @@ rec {
   impl = [
     knowledge_add.impl
     knowledge_search.impl
+    sandbox_delegate.impl
+    sandbox_status.impl
+    sandbox_cancel.impl
     send_event.impl
   ];
 
@@ -46,6 +49,25 @@ rec {
     impl = "app.feature.memory.data.mem_tool_server.MemorySearchToolServer";
     description = "Hybrid search across long-term memories, past stream episodes, channel lore, and user facts. Optionally filter by entity_name.";
     limit = 6;
+  };
+
+  sandbox_delegate = {
+    impl = "app.feature.sandbox.data.SandboxDelegateToolServer";
+    description = ''
+      Delegate a background task to your isolated Linux sandbox CLI agent (has internet browsing via Chromium/Playwright & curl, shell, sudo, Python, Node, virtual X11 desktop, and persistent files).
+      Use whenever a request naturally needs checking something online, opening a webpage, looking up current info/news/prices, running code, or doing multi-step work.
+      Returns task_id immediately without blocking chat; you will be notified automatically when it finishes — NEVER call sandbox_status in the same turn right after delegating.
+    '';
+  };
+
+  sandbox_status = {
+    impl = "app.feature.sandbox.data.SandboxStatusToolServer";
+    description = "Check live progress (current step, last tool, elapsed time) and recent results of your background sandbox tasks. Pass optional task_id.";
+  };
+
+  sandbox_cancel = {
+    impl = "app.feature.sandbox.data.SandboxCancelToolServer";
+    description = "Cancel a currently running background sandbox task. Pass optional task_id (defaults to the latest running task).";
   };
 
   exa = {

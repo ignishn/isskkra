@@ -8,7 +8,7 @@ from app.feature.ai_bot.domain import AiBot
 from app.feature.ai_bot.model import AiBotEvent
 from app.feature.encode.model import Message
 
-_EPHEMERAL_TOOL_NAMES = frozenset({"knowledge_search"})
+_EPHEMERAL_TOOL_NAMES = frozenset({"knowledge_search", "sandbox_status"})
 
 
 class ContextSession(SessionABC):
@@ -45,7 +45,7 @@ class ContextSession(SessionABC):
       stored_item = (
         {
           **item,
-          "output": "(ephemeral memory search result omitted from session history)",
+          "output": "(ephemeral tool output omitted from session history)",
         }
         if (
           isinstance(item, dict)

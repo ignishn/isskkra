@@ -598,8 +598,11 @@ class OpenAIBot(AiBot):
     event: StreamEvent,
   ) -> bool:
     # Dropping events that are ai-generated but not an AiTurn
-    # E.g. SendMessage, etc
+    # E.g. SendMessage, etc. Also drop transient sandbox completion events
+    # (delivered exclusively via the dedicated tool-restricted handback turn).
     if event.options.ai_generated and not isinstance(event, AiBotEvent.AiTurn):
+      return False
+    if event.__metadata__.platform == "sandbox":
       return False
 
     if features.modality.text and isinstance(event.__metadata__.modality, Modality.Text):
@@ -646,7 +649,7 @@ class OpenAIBot(AiBot):
       return
     body = request.content.decode(errors="replace")
     body = re.sub(
-      r"<(untrusted_(?:channel_memory|turn_memory|memory_search_result))>.*?</\1>",
+      r"<(untrusted_(?:channel_memory|turn_memory|memory_search_result|sandbox_output))>.*?</\1>",
       r"<\1>[redacted]</\1>",
       body,
       flags=re.DOTALL,
@@ -851,7 +854,7 @@ class OpenAIBot(AiBot):
         logger.exception(f"Tool {description.name} failed")
         raise
 
-      if description.name == "knowledge_search":
+      if description.name in ("knowledge_search", "sandbox_status"):
         logger.info(
           f"Tool {description.name} returned {len(str(result))} chars"
         )
@@ -904,6 +907,7 @@ class OpenAIBot(AiBot):
         text
         and "<untrusted_channel_memory>" not in text
         and "<untrusted_turn_memory>" not in text
+        and "<untrusted_sandbox_output>" not in text
       ):
         save_context.append(text)
 

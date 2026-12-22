@@ -8,6 +8,7 @@ from app.feature.ai_bot.domain import AiBot, SessionStorage
 from app.feature.encode.domain import EventsEncoder
 from app.feature.extract.domain import StreamExtractor
 from app.feature.memory.domain import MemoryStore
+from app.feature.sandbox.data.sandbox_manager import SandboxManager
 from app.feature.tool.domain import ToolServer
 from app.feature.transcribe.domain import Transcriptor
 
@@ -287,6 +288,30 @@ class Config(ConfigModel):
       max_turns: int
       turns_offset: int
 
+    class Sandbox(ConfigModel):
+      class Llm(ConfigModel):
+        base_url: str
+        api_key: str
+        model: str
+
+      impl: SandboxManager
+      enabled: bool = True
+      runner: Literal["vibe", "opencode"] = "vibe"
+      image: str = "isskkra-sandbox:latest"
+      workspace_root: str | None = None
+      memory_limit: str = "4g"
+      cpu_limit: float = 2.0
+      pids_limit: int = 256
+      shm_size: str = "2g"
+      novnc_port: int | None = 0
+      upstream_proxy: str | None = None
+      task_timeout_seconds: int = 180
+      max_turns: int = 25
+      cooldown_seconds: int = 5
+      disk_quota_mb: int = 2048
+      stop_container_on_shutdown: bool = False
+      llm: Llm
+
     ai_bot: AiBot
     extractor: Extractor
     transcriptor: Transcriptor
@@ -294,6 +319,7 @@ class Config(ConfigModel):
     context_encoder: ContextEncoder
     compacter: Compacter
     session_storage: SessionStorage
+    sandbox: Sandbox | None = None
 
   class Filters(ConfigModel):
     class Banwords(ConfigModel):
@@ -347,6 +373,9 @@ class Config(ConfigModel):
     knowledge_search: MemorySearch
     knowledge_add: MemoryAdd
     send_event: SendEvent
+    sandbox_delegate: ToolServerDescription | None = None
+    sandbox_status: ToolServerDescription | None = None
+    sandbox_cancel: ToolServerDescription | None = None
 
   class Commands(ConfigModel):
     class Pasta(ConfigModel):
