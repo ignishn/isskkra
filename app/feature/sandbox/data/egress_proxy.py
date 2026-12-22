@@ -29,7 +29,9 @@ _HOP_HEADERS = frozenset({
   "proxy-connection", "te", "trailers", "transfer-encoding", "upgrade",
 })
 _LLM_PREFIX = "/llm"
+_EXA_MCP_PREFIX = "/mcp/exa"
 _LLM_ENDPOINTS = {"POST": frozenset({"/chat/completions"}), "GET": frozenset({"/models"})}
+_EXA_SAFE_HEADERS = frozenset({"accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"})
 _MAX_BODY = 16 * 1024 * 1024
 _MAX_LLM_BODY = 4 * 1024 * 1024
 
@@ -236,6 +238,7 @@ class SandboxEgressProxy:
     llm_base_url: str,
     llm_api_key: str,
     upstream_proxy: str | None = None,
+    exa_mcp_url: str | None = None,
     connect_timeout: float = 15.0,
     idle_timeout: float = 120.0,
     llm_timeout: float = 180.0,
@@ -246,6 +249,7 @@ class SandboxEgressProxy:
     self._bind_host, self._requested_port, self._unix_path = bind_host, bind_port, unix_socket_path
     self._llm_base_url, self._llm_api_key = llm_base_url.rstrip("/"), llm_api_key
     self._upstream = UpstreamProxyConfig.parse(upstream_proxy)
+    self._exa_mcp_url = (exa_mcp_url or "").strip() or None
     self._tokens: dict[str, _Grant] = {}
     self._connect_timeout, self._idle_timeout, self._llm_timeout = connect_timeout, idle_timeout, llm_timeout
     self._max_conns, self._active_conns = max_connections, 0
@@ -260,10 +264,13 @@ class SandboxEgressProxy:
   def revoke_llm_token(self, token: str) -> None:
     self._tokens.pop(token, None)
 
-  def update_llm_upstream(self, *, llm_base_url: str, llm_api_key: str, upstream_proxy: str | None = None) -> None:
+  def update_llm_upstream(
+    self, *, llm_base_url: str, llm_api_key: str, upstream_proxy: str | None = None, exa_mcp_url: str | None = None
+  ) -> None:
     self._llm_base_url = llm_base_url.rstrip("/")
     self._llm_api_key = llm_api_key
     self._upstream = UpstreamProxyConfig.parse(upstream_proxy)
+    self._exa_mcp_url = (exa_mcp_url or "").strip() or None
 
   @property
   def port(self) -> int:
@@ -426,6 +433,8 @@ class SandboxEgressProxy:
         await self._handle_connect(target, r, w, started)
       elif target == _LLM_PREFIX or target.startswith(_LLM_PREFIX + "/"):
         await self._handle_llm(m_up, target, hdrs, r, w, started)
+      elif target == _EXA_MCP_PREFIX or target.startswith(_EXA_MCP_PREFIX + "/"):
+        await self._handle_exa_mcp(m_up, target, hdrs, r, w, started)
       elif target.startswith("http://"):
         await self._handle_http(method, target, ver, hdrs, r, w, started)
       elif target.startswith("https://"):
@@ -552,9 +561,40 @@ class SandboxEgressProxy:
       fwd_hdrs["Content-Type"] = "application/json"
 
     assert self._session is not None
-    async with self._session.request(
-      method, f"{self._llm_base_url}{subpath}", headers=fwd_hdrs, data=body or None, allow_redirects=False
-    ) as resp:
+    await self._forward_http_stream(
+      method, f"{self._llm_base_url}{subpath}", fwd_hdrs, body or None, cw, started
+    )
+
+  async def _handle_exa_mcp(
+    self, method: str, target: str, hdrs: list[tuple[str, str]],
+    cr: asyncio.StreamReader, cw: asyncio.StreamWriter, started: list[bool],
+  ) -> None:
+    if not self._exa_mcp_url:
+      raise _HttpErr(404, "Not Found", "Exa MCP is not configured")
+    auth = next((v for k, v in hdrs if k.lower() == "authorization"), "")
+    if self._match_token(auth) is None:
+      raise _HttpErr(401, "Unauthorized", "Invalid or expired sandbox token")
+    if target != _EXA_MCP_PREFIX or method not in ("POST", "GET", "DELETE"):
+      raise _HttpErr(403, "Forbidden", "Disallowed Exa MCP endpoint or method")
+
+    body = await self._read_body(cr, hdrs, _MAX_LLM_BODY) if method == "POST" else b""
+    grant = self._match_token(auth)
+    if grant is None:
+      raise _HttpErr(401, "Unauthorized", "Sandbox token was revoked")
+    if grant.used >= grant.max_requests:
+      raise _HttpErr(429, "Too Many Requests", "Task request limit exceeded")
+    grant.used += 1
+
+    fwd_hdrs = {k: v for k, v in hdrs if k.lower() in _EXA_SAFE_HEADERS}
+    fwd_hdrs.setdefault("Accept", "application/json, text/event-stream")
+    await self._forward_http_stream(method, self._exa_mcp_url, fwd_hdrs, body or None, cw, started)
+
+  async def _forward_http_stream(
+    self, method: str, url: str, fwd_hdrs: dict[str, str], body: bytes | None,
+    cw: asyncio.StreamWriter, started: list[bool],
+  ) -> None:
+    assert self._session is not None
+    async with self._session.request(method, url, headers=fwd_hdrs, data=body, allow_redirects=False) as resp:
       out_hdrs = [f"{k}: {v}" for k, v in resp.headers.items() if k.lower() not in _HOP_HEADERS]
       chunked = not any(k.lower() == "content-length" for k in resp.headers)
       if chunked:

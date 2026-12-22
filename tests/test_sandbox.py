@@ -413,9 +413,11 @@ def test_vibe_and_opencode_runners(tmp_path: Path) -> None:
     llm_base_url="http://127.0.0.1:3128/llm",
     llm_token="tok-v",
     model="gemini-3-flash",
+    exa_mcp_url="http://127.0.0.1:3128/mcp/exa",
   )
   toml = (tmp_path / "vibe" / "config.toml").read_text(encoding="utf-8")
   assert "http://127.0.0.1:3128/llm" in toml and "playwright-mcp" in toml and "tok-v" not in toml
+  assert 'name = "exa"' in toml and "http://127.0.0.1:3128/mcp/exa" in toml and 'api_key_env = "SANDBOX_LLM_TOKEN"' in toml
   assert env["SANDBOX_LLM_TOKEN"] == "tok-v"
   cmd = vibe.build_command(
     task_id="t-1", prompt="hi", workdir="/workspace/workspace", output_dir="/workspace/runs/t-1", max_turns=5, timeout_seconds=30
@@ -435,9 +437,11 @@ def test_vibe_and_opencode_runners(tmp_path: Path) -> None:
     llm_base_url="http://127.0.0.1:3128/llm",
     llm_token="tok-o",
     model="gemini-3-flash",
+    exa_mcp_url="http://127.0.0.1:3128/mcp/exa",
   )
   cfg = json.loads((tmp_path / "opencode" / "opencode.json").read_text(encoding="utf-8"))
   assert cfg["model"] == "sandbox/gemini-3-flash" and "tok-o" not in json.dumps(cfg)
+  assert cfg["mcp"]["exa"]["url"] == "http://127.0.0.1:3128/mcp/exa"
   assert oc_env["OPENCODE_CONFIG"] == "/etc/sandbox-config/opencode/opencode.json"
   oc_prog = TaskProgress()
   assert oc.parse_stream_line(json.dumps({"type": "text", "part": {"type": "text", "text": "Result"}}), oc_prog) == "Result"
@@ -670,11 +674,62 @@ async def test_sandbox_handback_never_overlaps_director_and_records_legacy_rate_
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_egress_proxy_exa_mcp_injects_upstream_and_enforces_token() -> None:
+  seen: list[tuple[str, str, str]] = []
+
+  async def _exa(request: web.Request) -> web.Response:
+    seen.append((request.method, request.query.get("exaApiKey", ""), request.headers.get("Authorization", "")))
+    return web.json_response({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+
+  app = web.Application()
+  app.router.add_post("/mcp", _exa)
+  runner = web.AppRunner(app)
+  await runner.setup()
+  site = web.TCPSite(runner, "127.0.0.1", 0)
+  await site.start()
+  port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+  proxy = SandboxEgressProxy(
+    bind_host="127.0.0.1",
+    llm_base_url="http://127.0.0.1:9",
+    llm_api_key="k",
+    exa_mcp_url=f"http://127.0.0.1:{port}/mcp?exaApiKey=real-exa-secret",
+  )
+  await proxy.start()
+  proxy.register_llm_token("tok-exa", max_requests=2)
+  try:
+    async with aiohttp.ClientSession() as s:
+      # Missing token -> 401
+      async with s.post(f"http://127.0.0.1:{proxy.port}/mcp/exa", json={"jsonrpc": "2.0"}) as r:
+        assert r.status == 401
+      # Valid token -> forwards to real exa_mcp_url on host, strips sandbox Authorization
+      async with s.post(
+        f"http://127.0.0.1:{proxy.port}/mcp/exa",
+        headers={"Authorization": "Bearer tok-exa"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+      ) as r:
+        assert r.status == 200
+        assert (await r.json())["result"]["ok"] is True
+      # Disallowed subpath -> 403
+      async with s.post(
+        f"http://127.0.0.1:{proxy.port}/mcp/exa/other",
+        headers={"Authorization": "Bearer tok-exa"},
+        json={},
+      ) as r:
+        assert r.status == 403
+    assert seen == [("POST", "real-exa-secret", "")]
+  finally:
+    await proxy.stop()
+    await runner.cleanup()
+
+
 def test_nix_config_loads_sandbox_module_and_tools() -> None:
   cp = ConfigProvider("config/config.nix")
   cfg = cp.get_for_subscription(next(iter(cp.get_subscriptions())))
   assert cfg.modules.sandbox.enabled is True
   assert cfg.modules.sandbox.runner == "vibe"
+  assert cfg.modules.sandbox.exa_mcp_url is not None
   tool_names = {getattr(t, "_name", None) for t in cfg.modules.ai_bot.response.features.tools}
   assert {"sandbox_delegate", "sandbox_status", "sandbox_cancel"} <= tool_names
   assert "sandbox_list_skills" not in tool_names

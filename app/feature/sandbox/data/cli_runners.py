@@ -47,7 +47,7 @@ class MistralVibeRunner(CliAgentRunner):
 
   @override
   def prepare_config(
-    self, *, config_dir_host: Path, config_dir_container: str, llm_base_url: str, llm_token: str, model: str
+    self, *, config_dir_host: Path, config_dir_container: str, llm_base_url: str, llm_token: str, model: str, exa_mcp_url: str | None = None
   ) -> dict[str, str]:
     toml = (
       'active_model = "sandbox-default"\nenable_auto_approve = true\n'
@@ -62,6 +62,12 @@ class MistralVibeRunner(CliAgentRunner):
       '[[mcp_servers]]\nname = "playwright"\ntransport = "stdio"\ncommand = "playwright-mcp"\n'
       f'args = {json.dumps(_PLAYWRIGHT_ARGS)}\nstartup_timeout_sec = 20.0\ntool_timeout_sec = 60.0\n'
     )
+    if exa_mcp_url:
+      toml += (
+        '\n[[mcp_servers]]\nname = "exa"\ntransport = "streamable-http"\n'
+        f'url = {json.dumps(exa_mcp_url)}\nstartup_timeout_sec = 20.0\ntool_timeout_sec = 60.0\n'
+        '[mcp_servers.auth]\ntype = "static"\napi_key_env = "SANDBOX_LLM_TOKEN"\n'
+      )
     atomic_write_text(config_dir_host / "vibe" / "config.toml", toml)
     return {"SANDBOX_VIBE_CONFIG": f"{config_dir_container}/vibe/config.toml", "SANDBOX_LLM_TOKEN": llm_token}
 
@@ -138,8 +144,18 @@ class OpenCodeRunner(CliAgentRunner):
 
   @override
   def prepare_config(
-    self, *, config_dir_host: Path, config_dir_container: str, llm_base_url: str, llm_token: str, model: str
+    self, *, config_dir_host: Path, config_dir_container: str, llm_base_url: str, llm_token: str, model: str, exa_mcp_url: str | None = None
   ) -> dict[str, str]:
+    mcp: dict[str, Any] = {
+      "playwright": {"type": "local", "command": ["playwright-mcp", *_PLAYWRIGHT_ARGS], "enabled": True}
+    }
+    if exa_mcp_url:
+      mcp["exa"] = {
+        "type": "remote",
+        "url": exa_mcp_url,
+        "headers": {"Authorization": "Bearer {env:SANDBOX_LLM_TOKEN}"},
+        "enabled": True,
+      }
     cfg = {
       "$schema": "https://opencode.ai/config.json",
       "model": f"sandbox/{model}",
@@ -151,7 +167,7 @@ class OpenCodeRunner(CliAgentRunner):
           "models": {model: {"name": model}},
         }
       },
-      "mcp": {"playwright": {"type": "local", "command": ["playwright-mcp", *_PLAYWRIGHT_ARGS], "enabled": True}},
+      "mcp": mcp,
     }
     atomic_write_text(config_dir_host / "opencode" / "opencode.json", json.dumps(cfg, indent=2))
     return {"OPENCODE_CONFIG": f"{config_dir_container}/opencode/opencode.json", "SANDBOX_LLM_TOKEN": llm_token}

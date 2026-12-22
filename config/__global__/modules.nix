@@ -241,6 +241,7 @@
     shm_size = "2g";
     novnc_port = 0; # 0 = auto-allocate loopback port per subscription (null disables)
     upstream_proxy = secrets.modules.sandbox.upstream_proxy or null;
+    exa_mcp_url = secrets.tools.exa.url or null;
     task_timeout_seconds = 180;
     max_turns = 25;
     cooldown_seconds = 5;

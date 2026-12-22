@@ -97,12 +97,14 @@ class SandboxManager:
           llm_base_url=cfg.llm.base_url,
           llm_api_key=cfg.llm.api_key,
           upstream_proxy=cfg.upstream_proxy or None,
+          exa_mcp_url=getattr(cfg, "exa_mcp_url", None) or None,
         )
       else:
         self._proxy.update_llm_upstream(
           llm_base_url=cfg.llm.base_url,
           llm_api_key=cfg.llm.api_key,
           upstream_proxy=cfg.upstream_proxy or None,
+          exa_mcp_url=getattr(cfg, "exa_mcp_url", None) or None,
         )
       if not self._started:
         await self._proxy.start()
@@ -210,6 +212,7 @@ class SandboxManager:
 
       token = secrets.token_urlsafe(32)
       proxy.register_llm_token(token, allowed_model=cfg.llm.model, max_requests=max(20, int(cfg.max_turns) * 4))
+      exa_proxy_url = f"http://127.0.0.1:{_LOCAL_PROXY_PORT}/mcp/exa" if getattr(cfg, "exa_mcp_url", None) else None
       async with self._start_lock:
         runner_env = await asyncio.to_thread(
           runner.prepare_config,
@@ -218,12 +221,15 @@ class SandboxManager:
           llm_base_url=f"http://127.0.0.1:{_LOCAL_PROXY_PORT}/llm",
           llm_token=token,
           model=cfg.llm.model,
+          exa_mcp_url=exa_proxy_url,
         )
 
       worker_prompt = (
         f"Task ID: {task.task_id}\nWorking directory: /workspace/workspace\n"
         f"Save files/screenshots in: /workspace/tasks/{task.task_id}/\n"
-        f"Skills: /workspace/skills/ and /etc/sandbox-skills/\n\nGoal:\n{task.prompt}\n\n"
+        f"Skills: /workspace/skills/ and /etc/sandbox-skills/\n"
+        + ("For web search, prefer the `exa` MCP tools first.\n" if exa_proxy_url else "")
+        + f"\nGoal:\n{task.prompt}\n\n"
         "Finish with a concise, factual summary of results and created file paths."
       )
       cmd = runner.build_command(

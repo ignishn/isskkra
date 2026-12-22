@@ -19,6 +19,7 @@ class CliAgentRunner(ABC):
     llm_base_url: str,
     llm_token: str,
     model: str,
+    exa_mcp_url: str | None = None,
   ) -> dict[str, str]:
     """Write runner config files atomically and return env vars for container exec."""
 

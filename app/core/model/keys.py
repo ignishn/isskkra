@@ -305,6 +305,7 @@ class Config(ConfigModel):
       shm_size: str = "2g"
       novnc_port: int | None = 0
       upstream_proxy: str | None = None
+      exa_mcp_url: str | None = None
       task_timeout_seconds: int = 180
       max_turns: int = 25
       cooldown_seconds: int = 5
