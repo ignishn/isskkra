@@ -65,6 +65,7 @@ quote-style = "double"
 
 [tool.pytest]
 asyncio_mode="auto"
+testpaths = ["tests"]
 
 [tool.pyright]
 extraPaths = ["generated"]

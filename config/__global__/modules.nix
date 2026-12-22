@@ -242,15 +242,15 @@
     novnc_port = 0; # 0 = auto-allocate loopback port per subscription (null disables)
     upstream_proxy = secrets.modules.sandbox.upstream_proxy or null;
     exa_mcp_url = secrets.tools.exa.url or null;
-    task_timeout_seconds = 180;
-    max_turns = 25;
+    task_timeout_seconds = 600;
+    max_turns = 100;
     cooldown_seconds = 5;
     disk_quota_mb = 2048;
     stop_container_on_shutdown = false;
-    llm = {
+    llm = lib.recursiveUpdate {
       base_url = integrations.models.gemini-3-flash.base_url;
       api_key = integrations.models.gemini-3-flash.api_key;
       model = integrations.models.gemini-3-flash.model;
-    };
+    } (secrets.modules.sandbox.llm or { });
   };
 }

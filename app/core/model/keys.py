@@ -306,8 +306,8 @@ class Config(ConfigModel):
       novnc_port: int | None = 0
       upstream_proxy: str | None = None
       exa_mcp_url: str | None = None
-      task_timeout_seconds: int = 180
-      max_turns: int = 25
+      task_timeout_seconds: int = 600
+      max_turns: int = 100
       cooldown_seconds: int = 5
       disk_quota_mb: int = 2048
       stop_container_on_shutdown: bool = False
