@@ -34,6 +34,9 @@ rec {
         If the latest event isn't worth reacting to, stay silent and do not call send_event.
       '';
     };
+    director = {
+      enabled = true;
+    };
   };
 
   audio_segments = {

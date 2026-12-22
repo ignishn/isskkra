@@ -1,13 +1,34 @@
 import asyncio
 import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import override
+from typing import Any, Literal, override
 
 from loguru import logger
 
 from app.core.domain.provider import EventProvider
-from app.core.model import EventBus, StreamContext, TwitchEvent
+from app.core.model import EventBus, StreamContext, StreamEvent, TwitchEvent
+from app.feature.ai_bot.data.chatter_director import (
+  BudgetConfig,
+  ChatterBudgeter,
+  DirectorDecision,
+  FastWaveResponder,
+  ModePolicy,
+  ResolvedDirectorAction,
+  Urgency,
+  build_response_instruction,
+  classify_event_trigger,
+  collect_channel_emotes,
+  compute_activity_mode,
+  extract_director_window,
+  format_director_input,
+  is_action_still_fresh,
+  is_director_candidate_event,
+  is_question_already_answered,
+  mentions_bot,
+  resolve_director_decision,
+)
 from app.feature.ai_bot.data.reply_gate import (
   ReplyGateDecision,
   check_rate_limit,
@@ -19,16 +40,91 @@ from app.feature.ai_bot.model import AiBotRequest
 from app.feature.transcribe.model.event import TranscriptionEvents
 
 
+class _DirectorBusProxy(EventBus):
+  """Attaches exact Director metadata to outbound SendMessage events and reserves pending sends synchronously."""
+
+  def __init__(
+    self,
+    bus: EventBus,
+    *,
+    meta: dict[str, Any],
+    budgeter: ChatterBudgeter,
+    clock: Callable[[], datetime],
+  ):
+    self._bus = bus
+    self._meta = meta
+    self._budgeter = budgeter
+    self._clock = clock
+
+  @property
+  @override
+  def subscription(self):
+    return self._bus.subscription
+
+  @override
+  def publish(self, event: StreamEvent) -> None:
+    if isinstance(event, TwitchEvent.SendMessage):
+      event.options.extras["director"] = dict(self._meta)
+      target_id = event.replies_to_id or self._meta.get("target_message_id")
+      self._budgeter.reserve_pending_send(event.event_id, self._clock(), target_message_id=target_id)
+    self._bus.publish(event)
+
+  @override
+  async def call(self, event: StreamEvent):
+    return await self._bus.call(event)
+
+  @override
+  def register_action(self, action):
+    return self._bus.register_action(action)
+
+  def __getattr__(self, name: str):
+    return getattr(self._bus, name)
+
+
 class AiBotProvider(EventProvider):
   @dataclass
   class AiBotProviderData:
     lock: asyncio.Lock
     last_used: datetime | None = None
     reply_timestamps: list[datetime] = field(default_factory=list)
+    budgeter: ChatterBudgeter = field(default_factory=ChatterBudgeter)
+    last_normal_check: datetime | None = None
+    new_events_since_check: int = 0
 
-  def __init__(self):
+  def __init__(self, clock: Callable[[], datetime] = datetime.now, bot_name: str = "isskkra"):
+    self._clock = clock
+    self._bot_name = bot_name
     self._spontaneous_reset = asyncio.Event()
     self._spontaneous_armed = False
+    # Unified Director runtime state (debounce timer separated from active LLM evaluation)
+    self._debounce_task: asyncio.Task | None = None
+    self._debounce_kind: Literal["high", "normal"] | None = None
+    self._eval_task: asyncio.Task | None = None
+    self._high_first_seen: datetime | None = None
+    self._focus_message_ids: dict[str, None] = {}
+    self._active_response_task: asyncio.Task | None = None
+    self._active_urgency: Urgency | None = None
+    self._pending_high_flush = False
+    self._deferred_action_task: asyncio.Task | None = None
+    self._last_checked_wave: tuple[str, datetime] | None = None
+    self._fast_wave_responder = FastWaveResponder()
+    self._shutting_down = False
+
+  def _cache(self, bus: EventBus):
+    return bus.context.cache.get(
+      AiBotProvider.AiBotProviderData,
+      lambda: self._create_provider_data(bus.context),
+    )
+
+  def _director_cfg(self, context: StreamContext):
+    ai_cfg = getattr(context.config.providers, "ai_bot", None)
+    return getattr(ai_cfg, "director", None)
+
+  def _is_director_enabled(self, context: StreamContext) -> bool:
+    d_cfg = self._director_cfg(context)
+    if d_cfg is None or not getattr(d_cfg, "enabled", False):
+      return False
+    return getattr(context.config.modules.ai_bot, "chatter_director", None) is not None
 
   def _reset_spontaneous_timer(self) -> None:
     self._spontaneous_armed = False
@@ -36,6 +132,7 @@ class AiBotProvider(EventProvider):
 
   @override
   async def run(self, bus: EventBus):
+    self._shutting_down = False
     self._spontaneous_reset.clear()
     self._spontaneous_armed = False
     sub = bus.subscription.subscribe(lambda c: asyncio.create_task(self._handle(bus, c)))
@@ -43,13 +140,491 @@ class AiBotProvider(EventProvider):
     try:
       await asyncio.Event().wait()
     finally:
-      spontaneous_task.cancel()
+      self._shutting_down = True
       sub.dispose()
+      tasks = [
+        t for t in (
+          spontaneous_task, self._debounce_task, self._eval_task,
+          self._active_response_task, self._deferred_action_task,
+        )
+        if t is not None and not t.done()
+      ]
+      for t in tasks:
+        t.cancel()
+      if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+  # ------------------------------------------------------------------
+  # Unified Chatter Director
+  # ------------------------------------------------------------------
+
+  def _build_budget_config(self, context: StreamContext) -> BudgetConfig:
+    d_cfg = self._director_cfg(context)
+    if d_cfg is None:
+      return BudgetConfig()
+    return BudgetConfig(
+      min_gap_seconds=d_cfg.min_gap_seconds,
+      medium_max_sov=d_cfg.medium_max_sov,
+      low_max_sov=d_cfg.low_max_sov,
+      user_spam_cooldown_seconds=d_cfg.user_spam_cooldown_seconds,
+    )
+
+  async def _record_bus_send(self, bus: EventBus, event: TwitchEvent.SendMessage) -> None:
+    """Single source of truth: record outbound SendMessage after EventBus safety filters accept it."""
+    raw_meta = event.options.extras.get("director")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+
+    author: str | None = None
+    if event.replies_to_id:
+      for ev in reversed(list(bus.context.event_queue)):
+        if isinstance(ev, TwitchEvent.Message) and ev.id == event.replies_to_id:
+          author = ev.author
+          break
+
+    final_author = author or meta.get("author")
+    final_msg_id = event.replies_to_id or meta.get("target_message_id")
+    now = self._clock()
+    async with self._cache(bus) as pd:
+      recorded = pd.budgeter.record_reply(
+        now,
+        author=final_author,
+        target_message_id=final_msg_id,
+        send_event_id=event.event_id,
+      )
+      if recorded and meta.get("is_brushoff") and final_author:
+        pd.budgeter.confirm_spam_brushoff(final_author, now)
+
+  async def _handle_director_event(self, bus: EventBus, context: StreamContext) -> None:
+    event, d_cfg = context.event, self._director_cfg(context)
+    if d_cfg is None:
+      return
+    if isinstance(event, TwitchEvent.SendMessage):
+      await self._record_bus_send(bus, event)
+      return
+    streamer_name = getattr(context.config.providers.twitch, "sub", None)
+    if not is_director_candidate_event(event, bot_name=self._bot_name, streamer_name=streamer_name):
+      return
+
+    now = event.timestamp if isinstance(event.timestamp, datetime) else self._clock()
+    events, _, stats = extract_director_window(context.event_queue, now, bot_name=self._bot_name)
+    channel_emotes = collect_channel_emotes(context.event_queue)
+    trigger = classify_event_trigger(
+      event, events, now,
+      bot_name=self._bot_name,
+      streamer_name=streamer_name,
+      match_regex=context.config.providers.ai_bot.match_regex,
+      channel_emotes=channel_emotes,
+    )
+    if trigger == "ignore":
+      return
+
+    async with self._cache(bus) as pd:
+      pd.new_events_since_check += 1
+      new_count, last_check = pd.new_events_since_check, pd.last_normal_check
+
+    is_online = self._is_stream_online(context)
+    if isinstance(event, TwitchEvent.Message) and event.id and (trigger == "high" or is_online or not d_cfg.only_when_online):
+      self._focus_message_ids[event.id] = None
+      if len(self._focus_message_ids) > 30:
+        for old_id in list(self._focus_message_ids)[: len(self._focus_message_ids) - 20]:
+          del self._focus_message_ids[old_id]
+
+    if trigger == "high":
+      self._schedule_director_flush(bus, kind="high", delay=d_cfg.high_debounce_seconds)
+      return
+
+    if (d_cfg.only_when_online and not is_online) or self._debounce_kind == "high":
+      return
+    since = (now - last_check).total_seconds() if last_check else 999.0
+    is_fresh_wave = stats.wave is not None and (
+      self._last_checked_wave is None
+      or self._last_checked_wave[0] != stats.wave.kind
+      or (now - self._last_checked_wave[1]).total_seconds() >= 20.0
+    )
+    if not is_fresh_wave and (
+      new_count < d_cfg.min_new_events_for_normal
+      or since < d_cfg.min_normal_check_interval_seconds
+    ):
+      return
+    self._schedule_director_flush(bus, kind="normal", delay=d_cfg.normal_debounce_seconds)
+
+  def _schedule_director_flush(
+    self, bus: EventBus, *, kind: Literal["high", "normal"], delay: float,
+  ) -> None:
+    if self._shutting_down:
+      return
+    if kind == "high":
+      if self._eval_task is not None and not self._eval_task.done():
+        self._pending_high_flush = True
+        return
+      now = self._clock()
+      self._high_first_seen = self._high_first_seen or now
+      eff_delay = max(0.05, min(delay, 2.0 - (now - self._high_first_seen).total_seconds()))
+      if self._debounce_task is not None and not self._debounce_task.done():
+        self._debounce_task.cancel()
+      self._debounce_kind = "high"
+      self._debounce_task = asyncio.create_task(self._debounce_then_eval(bus, "high", eff_delay))
+      return
+
+    if (self._debounce_task and not self._debounce_task.done()) or (self._eval_task and not self._eval_task.done()):
+      return
+    self._debounce_kind = "normal"
+    self._debounce_task = asyncio.create_task(self._debounce_then_eval(bus, "normal", delay))
+
+  async def _debounce_then_eval(
+    self, bus: EventBus, kind: Literal["high", "normal"], delay: float,
+  ) -> None:
+    try:
+      await asyncio.sleep(delay)
+    except asyncio.CancelledError:
+      return
+    finally:
+      if self._debounce_task is asyncio.current_task():
+        self._debounce_task = None
+        self._debounce_kind = None
+    if self._shutting_down:
+      return
+    if kind == "high":
+      self._high_first_seen = None
+    self._eval_task = asyncio.create_task(self._run_eval_wrapper(bus, kind))
+
+  async def _run_eval_wrapper(self, bus: EventBus, kind: Literal["high", "normal"]) -> None:
+    try:
+      await self._run_director_cycle(bus, trigger_kind=kind)
+    except asyncio.CancelledError:
+      raise
+    except Exception:
+      logger.exception(f"Director cycle ({kind}) failed")
+    finally:
+      if self._eval_task is asyncio.current_task():
+        self._eval_task = None
+      if self._pending_high_flush and not self._shutting_down:
+        if not (self._active_response_task and not self._active_response_task.done() and self._active_urgency == "high"):
+          self._pending_high_flush = False
+          d_cfg = self._director_cfg(bus.context)
+          self._schedule_director_flush(bus, kind="high", delay=min(d_cfg.high_debounce_seconds if d_cfg else 1.0, 0.25))
+
+  async def _run_director_cycle(
+    self, bus: EventBus, *, trigger_kind: Literal["high", "normal"],
+  ) -> ResolvedDirectorAction | None:
+    context, d_cfg = bus.context, self._director_cfg(bus.context)
+    if d_cfg is None:
+      return None
+
+    if self._active_response_task and not self._active_response_task.done():
+      if trigger_kind == "high" and self._active_urgency == "high":
+        self._pending_high_flush = True
+        return None
+      if trigger_kind == "normal":
+        return None
+
+    now = self._clock()
+    focus_ids = set(self._focus_message_ids)
+    self._focus_message_ids.clear()
+
+    events, ref_map, stats = extract_director_window(context.event_queue, now, bot_name=self._bot_name)
+    if not events:
+      return None
+
+    mode_policy = compute_activity_mode(stats.human_msgs_60s, stats.wave)
+    focus_refs = {e.ref_id for e in events if e.ref_id is not None and e.message_id in focus_ids}
+    is_online = self._is_stream_online(context)
+    if stats.wave is not None:
+      self._last_checked_wave = (stats.wave.kind, now)
+
+    async with self._cache(bus) as pd:
+      last_s = pd.budgeter.seconds_since_last_reply(now)
+      sov = pd.budgeter.share_of_voice(now, stats.human_msgs_180s)
+      pd.new_events_since_check = 0
+      if trigger_kind == "normal":
+        pd.last_normal_check = now
+        med_ok, med_reason = pd.budgeter.can_speak(
+          "medium", now, human_msgs_in_window=stats.human_msgs_180s,
+          is_online=is_online, only_when_online=d_cfg.only_when_online, mode_policy=mode_policy,
+        )
+        low_ok = False
+        if not med_ok and stats.wave is not None:
+          low_ok, _ = pd.budgeter.can_speak(
+            "low", now, human_msgs_in_window=stats.human_msgs_180s,
+            is_online=is_online, only_when_online=d_cfg.only_when_online, mode_policy=mode_policy,
+          )
+        if not med_ok and not low_ok:
+          logger.debug(f"Skipping normal director LLM call: {med_reason}")
+          return None
+
+    director_input = format_director_input(
+      events, now,
+      bot_name=self._bot_name,
+      streamer_name=context.config.providers.twitch.sub,
+      seconds_since_bot_spoke=last_s, share_of_voice=sov,
+      chat_mode=mode_policy.mode, human_msgs_60s=stats.human_msgs_60s,
+      wave=stats.wave, focus_refs=focus_refs,
+    )
+    resp = await context.config.modules.ai_bot.impl.run(
+      bus=bus,
+      request=AiBotRequest(
+        params=context.config.modules.ai_bot.chatter_director,
+        instructions=director_input,
+        response_type=DirectorDecision,
+      ),
+    )
+    output = resp.output
+    if not isinstance(output, DirectorDecision):
+      return None
+
+    match_regex = context.config.providers.ai_bot.match_regex
+    streamer_name = getattr(context.config.providers.twitch, "sub", None)
+    resolved = resolve_director_decision(
+      output, ref_map, self._clock(), events=events,
+      bot_name=self._bot_name, streamer_name=streamer_name,
+      match_regex=match_regex,
+      channel_emotes=collect_channel_emotes(context.event_queue),
+      wave=stats.wave,
+    )
+    logger.info(
+      f"Director ({trigger_kind}, mode={mode_policy.mode}): "
+      f"{output.addressed_to}/{output.intent} ref={output.target_ref} -> {resolved.action} "
+      f"({resolved.urgency}, override={resolved.override_reason})"
+    )
+
+    if not resolved.should_act:
+      if resolved.intent == "spam_repeat":
+        return await self._maybe_spam_brushoff(bus, output, ref_map, focus_refs, mode_policy, match_regex) or resolved
+      return resolved
+
+    target = resolved.target_event
+    t_author = target.author if target else None
+    t_msg_id = target.message_id if target else None
+    check_now = self._clock()
+
+    async with self._cache(bus) as pd:
+      allowed, reason = pd.budgeter.can_speak(
+        resolved.urgency, check_now,
+        author=t_author, target_message_id=t_msg_id,
+        human_msgs_in_window=stats.human_msgs_180s,
+        is_online=self._is_stream_online(context), only_when_online=d_cfg.only_when_online,
+        mode_policy=mode_policy,
+      )
+      if not allowed:
+        if resolved.urgency == "high" and reason and reason.startswith("hard_rate_limit:min_gap"):
+          wait_s = pd.budgeter.seconds_until_min_gap(check_now)
+          if wait_s > 0 and pd.budgeter.check_user_fatigue(
+            t_author, resolved.urgency, check_now + timedelta(seconds=wait_s + 0.05), prune=False
+          ) is None:
+            # Hold already-decided action directly — NEVER re-call Director LLM in a spin-loop!
+            self._schedule_deferred_action(bus, resolved, wait_s + 0.05, check_answered=False)
+            logger.info(f"Holding high action ({resolved.action}) for {wait_s:.1f}s (min_gap)")
+            return ResolvedDirectorAction("pass", resolved.urgency, resolved.intent, override_reason=f"held_min_gap:{wait_s:.1f}s")
+        logger.info(f"Director action {resolved.action} ({resolved.urgency}) blocked: {reason}")
+        return ResolvedDirectorAction("pass", resolved.urgency, resolved.intent, override_reason=f"budget:{reason}")
+
+    if resolved.urgency == "high" and self._deferred_action_task and not self._deferred_action_task.done():
+      self._deferred_action_task.cancel()
+
+    defer_s = float(d_cfg.unanswered_question_defer_seconds or 0.0)
+    if (
+      resolved.action == "reply_viewer"
+      and resolved.intent == "unanswered_chat_question"
+      and target is not None and bool(t_msg_id) and defer_s > 0.0
+    ):
+      self._schedule_deferred_action(bus, resolved, defer_s, check_answered=True)
+      return resolved
+
+    await self._launch_director_response(bus, resolved, mode_policy=mode_policy)
+    return resolved
+
+  def _schedule_deferred_action(
+    self, bus: EventBus, resolved: ResolvedDirectorAction, delay_s: float, *, check_answered: bool,
+  ) -> None:
+    if self._shutting_down:
+      return
+    if self._deferred_action_task and not self._deferred_action_task.done():
+      self._deferred_action_task.cancel()
+    self._deferred_action_task = asyncio.create_task(
+      self._run_deferred_action(bus, resolved, delay_s, check_answered=check_answered)
+    )
+
+  async def _run_deferred_action(
+    self, bus: EventBus, resolved: ResolvedDirectorAction, delay_s: float, *, check_answered: bool,
+  ) -> None:
+    try:
+      await asyncio.sleep(delay_s)
+    except asyncio.CancelledError:
+      return
+    finally:
+      if self._deferred_action_task is asyncio.current_task():
+        self._deferred_action_task = None
+    context, d_cfg = bus.context, self._director_cfg(bus.context)
+    now = self._clock()
+    if d_cfg is None or self._shutting_down:
+      return
+    if self._active_response_task and not self._active_response_task.done():
+      if resolved.urgency != "high" or self._active_urgency == "high":
+        return
+    if check_answered:
+      answered, why = is_question_already_answered(resolved, context.event_queue, now, bot_name=self._bot_name)
+      if answered:
+        logger.info(f"Deferred question already answered ({why})")
+        return
+    if not is_action_still_fresh(
+      resolved, now,
+      max_high_age_seconds=int(35 + delay_s),
+      max_non_high_age_seconds=int(18 + delay_s + 8),
+    ):
+      return
+    for attempt in range(2):
+      now = self._clock()
+      _, _, stats = extract_director_window(context.event_queue, now, bot_name=self._bot_name)
+      fresh_mode = compute_activity_mode(stats.human_msgs_60s, stats.wave)
+      target = resolved.target_event
+      retry_wait = 0.0
+      async with self._cache(bus) as pd:
+        allowed, reason = pd.budgeter.can_speak(
+          resolved.urgency, now,
+          author=target.author if target else None,
+          target_message_id=target.message_id if target else None,
+          human_msgs_in_window=stats.human_msgs_180s,
+          is_online=self._is_stream_online(context), only_when_online=d_cfg.only_when_online,
+          mode_policy=fresh_mode,
+        )
+        if not allowed:
+          if attempt == 0 and resolved.urgency == "high" and reason and reason.startswith("hard_rate_limit:min_gap"):
+            retry_wait = pd.budgeter.seconds_until_min_gap(now)
+          if retry_wait <= 0:
+            logger.info(f"Deferred action blocked after wait: {reason}")
+            return
+      if retry_wait > 0:
+        await asyncio.sleep(retry_wait + 0.05)
+        if self._shutting_down:
+          return
+        continue
+      await self._launch_director_response(bus, resolved, mode_policy=fresh_mode)
+      return
+
+  async def _maybe_spam_brushoff(
+    self,
+    bus: EventBus,
+    output: DirectorDecision,
+    ref_map: dict,
+    focus_refs: set[int],
+    mode_policy: ModePolicy,
+    match_regex: str | None,
+  ) -> ResolvedDirectorAction | None:
+    now = self._clock()
+    bot_low = self._bot_name.lower()
+    async with self._cache(bus) as pd:
+      def _is_verified_spammer(ev) -> bool:
+        if ev is None or not ev.author or not ev.message_id:
+          return False
+        if ev.message_id in pd.budgeter.replied_message_ids:
+          return False
+        if (now - ev.timestamp).total_seconds() > 35:
+          return False
+        directed = mentions_bot(ev.text, match_regex) or (ev.reply_to_author or "").lower() == bot_low
+        return directed and pd.budgeter.has_recent_interaction(ev.author, now)
+
+      cand = ref_map.get(output.target_ref) if output.target_ref is not None else None
+      target = cand if _is_verified_spammer(cand) else next(
+        (ref_map[r] for r in sorted(focus_refs, reverse=True) if r in ref_map and _is_verified_spammer(ref_map[r])),
+        None,
+      )
+      if target is None or not pd.budgeter.should_brushoff_spam(target.author, target.message_id, now):
+        return None
+
+    action = ResolvedDirectorAction("reply_viewer", "high", "spam_brushoff", target, override_reason="spam_brushoff_roast")
+    logger.info(f"Firing one-shot spam brushoff roast at {target.author}")
+    await self._launch_director_response(bus, action, mode_policy=mode_policy)
+    return action
+
+  async def _launch_director_response(
+    self, bus: EventBus, resolved: ResolvedDirectorAction, *, mode_policy: ModePolicy,
+  ) -> None:
+    if self._shutting_down:
+      return
+    if self._active_response_task and not self._active_response_task.done():
+      if resolved.urgency == "high" and self._active_urgency in ("low", "medium"):
+        old = self._active_response_task
+        old.cancel()
+        await asyncio.wait([old])
+        if not old.cancelled() and (exc := old.exception()) is not None:
+          logger.error(f"Preempted response task raised before cancel: {exc!r}")
+        if self._shutting_down or (self._active_response_task and not self._active_response_task.done()):
+          return
+      else:
+        return
+    self._active_urgency = resolved.urgency
+    self._active_response_task = asyncio.create_task(
+      self._execute_director_response(bus, resolved, mode_policy=mode_policy)
+    )
+
+  async def _execute_director_response(
+    self, bus: EventBus, resolved: ResolvedDirectorAction, *, mode_policy: ModePolicy,
+  ) -> None:
+    context, d_cfg = bus.context, self._director_cfg(bus.context)
+    target = resolved.target_event
+    t_author = target.author if target else None
+    t_msg_id = target.message_id if target else None
+    try:
+      async with self._cache(bus) as pd:
+        budgeter = pd.budgeter
+      send_meta: dict[str, Any] = {
+        "author": t_author,
+        "target_message_id": t_msg_id,
+        "is_brushoff": resolved.intent == "spam_brushoff",
+      }
+      send_bus = _DirectorBusProxy(bus, meta=send_meta, budgeter=budgeter, clock=self._clock)
+
+      if resolved.action == "join_wave" and d_cfg and d_cfg.fast_wave_enabled:
+        wkind = resolved.wave.kind if resolved.wave else "greeting"
+        text = self._fast_wave_responder.generate(wkind, collect_channel_emotes(context.event_queue))
+        lo, hi = mode_policy.wave_delay_range
+        if hi > 0:
+          await asyncio.sleep(random.uniform(lo, hi))
+        send_now = self._clock()
+        if not is_action_still_fresh(resolved, send_now, max_non_high_age_seconds=30):
+          return
+        ev = TwitchEvent.SendMessage(message=text, replies_to_id=t_msg_id, timestamp=send_now)
+        ev.options.safe, ev.options.ai_generated = False, True
+        send_bus.publish(ev)
+        # Budget is recorded in `_record_bus_send` AFTER EventBus safety filters accept `ev`.
+        logger.info(f"Published fast-path {wkind} wave: {text!r}")
+        return
+
+      instruction = build_response_instruction(
+        resolved, self._clock(),
+        streamer_name=context.config.providers.twitch.sub,
+        chat_mode=mode_policy.mode,
+      )
+      await context.config.modules.ai_bot.impl.run(
+        bus=send_bus,
+        request=AiBotRequest(
+          params=context.config.modules.ai_bot.response,
+          instructions=instruction,
+          user_id=t_author,
+        ),
+      )
+    except asyncio.CancelledError:
+      logger.info(f"Preempted/cancelled {resolved.urgency} response ({resolved.action})")
+      raise
+    except Exception:
+      logger.exception(f"Director response task failed ({resolved.action})")
+    finally:
+      if self._active_response_task is asyncio.current_task():
+        self._active_urgency = None
+        self._active_response_task = None
+      if self._pending_high_flush and not self._shutting_down:
+        self._pending_high_flush = False
+        delay = min(d_cfg.high_debounce_seconds if d_cfg else 1.0, 0.25)
+        self._schedule_director_flush(bus, kind="high", delay=delay)
+
+  # ------------------------------------------------------------------
+  # Legacy fallback path (preserved verbatim from HEAD for director.enabled=False)
+  # ------------------------------------------------------------------
 
   async def _spontaneous_loop(self, bus: EventBus):
     while True:
       cfg = bus.context.config.providers.ai_bot.spontaneous
-      if not cfg.enabled:
+      if not cfg.enabled or self._is_director_enabled(bus.context):
         self._spontaneous_armed = False
         await asyncio.sleep(5)
         continue
@@ -105,10 +680,7 @@ class AiBotProvider(EventProvider):
       logger.debug("Skipping spontaneous reply: stream is offline")
       return False
 
-    async with bus.context.cache.get(
-      AiBotProvider.AiBotProviderData,
-      lambda: self._create_provider_data(context),
-    ) as provider_data:
+    async with self._cache(bus) as provider_data:
       lock = provider_data.lock
       if lock.locked():
         logger.debug("Skipping spontaneous reply: bot is busy")
@@ -171,6 +743,10 @@ class AiBotProvider(EventProvider):
 
   async def _handle(self, bus: EventBus, context: StreamContext):
     logger.info(f"Handling message: {context.event}")
+    if self._is_director_enabled(context):
+      await self._handle_director_event(bus, context)
+      return
+
     replied = await self._handle_message(bus, context)
     if (
       not replied
@@ -203,10 +779,7 @@ class AiBotProvider(EventProvider):
     ):
       return False
 
-    async with bus.context.cache.get(
-      AiBotProvider.AiBotProviderData,
-      lambda: self._create_provider_data(context),
-    ) as provider_data:
+    async with self._cache(bus) as provider_data:
       lock = provider_data.lock
       if lock.locked():
         logger.debug("Skipping message: bot is currently generating a reply")
@@ -237,10 +810,7 @@ class AiBotProvider(EventProvider):
       return False
 
     bot = context.config.modules.ai_bot.impl
-    async with bus.context.cache.get(
-      AiBotProvider.AiBotProviderData,
-      lambda: self._create_provider_data(context),
-    ) as provider_data:
+    async with self._cache(bus) as provider_data:
       lock = provider_data.lock
       if lock.locked():
         logger.debug("Skipping message after gate: bot became busy")
@@ -280,16 +850,20 @@ class AiBotProvider(EventProvider):
     return True
 
   def _create_provider_data(self, context: StreamContext) -> AiBotProviderData:
-    cutoff = datetime.now() - timedelta(seconds=120)
+    now = self._clock()
+    cutoff = now - timedelta(seconds=120)
     recent_sent = [
       ev.timestamp
       for ev in list(context.event_queue)
       if isinstance(ev, TwitchEvent.SendMessage) and ev.timestamp >= cutoff
     ]
+    budgeter = ChatterBudgeter(config=self._build_budget_config(context))
+    budgeter.seed_from_queue(context.event_queue, now=now)
     return AiBotProvider.AiBotProviderData(
       lock=asyncio.Lock(),
       last_used=max(recent_sent) if recent_sent else None,
       reply_timestamps=recent_sent,
+      budgeter=budgeter,
     )
 
   async def _detect_message_to_reply(

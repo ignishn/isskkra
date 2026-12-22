@@ -10,7 +10,7 @@ rec {
     impl = "app.feature.ai_bot.data.send_event_tool_server.SendEventToolServer";
     description = "Send event to the chat. Each event can be sent only once every n seconds. Allowed events: {}";
     cooldown = {
-      seconds = 15;
+      seconds = 5;
       error_description = "Event {} is not published, it is on cooldown. Do not try to send it again.";
     };
     max_queued = 1;

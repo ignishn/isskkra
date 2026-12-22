@@ -7,7 +7,7 @@
   ...
 }:
 {
-  ai_bot = {
+  ai_bot = rec {
     impl = "app.feature.ai_bot.data.openai_ai_bot.OpenAIBot";
     tracing = {
       api_key = secrets.modules.ai_bot.tracing.api_key;
@@ -126,6 +126,12 @@
         };
       };
       system_prompt = import ./prompts/addressing_detector.nix { };
+    };
+    chatter_director = lib.recursiveUpdate addressing_detector {
+      agent_name = "Chatter Director";
+      workflow_name = "Chatter Director";
+      settings.max_tokens = 96;
+      system_prompt = import ./prompts/chatter_director.nix { };
     };
     memory_consolidator = lib.recursiveUpdate integrations.models.gemini-3-flash {
       agent_name = "Memory Consolidator";

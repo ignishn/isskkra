@@ -85,6 +85,17 @@ def _is_memory_consolidation_workflow(workflow_name: str) -> bool:
   return workflow_name in ("MemoryConsolidation", "Memory Consolidation")
 
 
+def is_send_event_accepted(output: Any) -> bool:
+  """Return True only when SendEventToolServer accepted (published or queued) a send."""
+  if not isinstance(output, str):
+    return False
+  return (
+    output.startswith("Event ")
+    and "not published" not in output
+    and (" published" in output or " queued" in output)
+  )
+
+
 class OpenAIBot(AiBot):
   @dataclass
   class BotCache:
@@ -119,7 +130,8 @@ class OpenAIBot(AiBot):
   ) -> AiBotResponse:
     state = self._build_run_state(context, request)
     previous_events = await self._load_previous_events(state)
-    tools, mcp_servers = await self._resolve_tools(bus, state.params)
+    send_guard = {"claimed": False}
+    tools, mcp_servers = await self._resolve_tools(bus, state.params, send_guard=send_guard)
 
     try:
       await self._connect_mcp_servers(mcp_servers)
@@ -193,12 +205,13 @@ class OpenAIBot(AiBot):
     self,
     bus: EventBus,
     params: Config.Modules.AiBot.Params,
+    send_guard: dict[str, bool] | None = None,
   ) -> tuple[list[Tool], list[MCPServer]]:
     tools: list[Tool] = []
     mcp_servers: list[MCPServer] = []
 
     for server in self._iter_tool_servers(params):
-      resolved_tool = await self._tool_server_to_tool(bus, server)
+      resolved_tool = await self._tool_server_to_tool(bus, server, send_guard=send_guard)
       if isinstance(resolved_tool, Tool):
         tools.append(resolved_tool)
       elif isinstance(resolved_tool, MCPServer):
@@ -569,6 +582,11 @@ class OpenAIBot(AiBot):
     context: RunContextWrapper[Any],
     tool_results: list[FunctionToolResult],
   ) -> ToolsToFinalOutputResult:
+    for res in tool_results:
+      if getattr(res.tool, "name", None) == "send_event":
+        out = str(res.output or "")
+        if is_send_event_accepted(out):
+          return ToolsToFinalOutputResult(is_final_output=True, final_output=out)
     return ToolsToFinalOutputResult(
       is_final_output=False,
       final_output=tool_results[-1].output,
@@ -721,12 +739,13 @@ class OpenAIBot(AiBot):
     self,
     bus: EventBus,
     server: ToolServer,
+    send_guard: dict[str, bool] | None = None,
   ) -> Tool | MCPServer:
     description = server.get_tool_description(bus)
     tool_filter = self._build_tool_filter(description)
 
     if description.tool_type == "func":
-      return self._func_tool_server_to_tool(bus, server, description)
+      return self._func_tool_server_to_tool(bus, server, description, send_guard=send_guard)
     if description.tool_type == "http":
       return self._build_http_mcp_server(description, tool_filter)
     if description.tool_type == "sse":
@@ -794,6 +813,7 @@ class OpenAIBot(AiBot):
     context: EventBus,
     server: ToolServer,
     description: ToolDescription,
+    send_guard: dict[str, bool] | None = None,
   ) -> Tool:
     tool_signature = signature(type(server).call_tool)
     params = list(tool_signature.parameters.values())[2:]
@@ -804,11 +824,25 @@ class OpenAIBot(AiBot):
         all_params = wrapper_sig.bind(*args, **kwargs)
         all_params.apply_defaults()
         bound_kwargs = all_params.arguments
+        claimed_now = False
+        if description.name == "send_event" and send_guard is not None:
+          if send_guard.get("claimed", False):
+            logger.warning("Blocked duplicate send_event call within the same agent turn")
+            return "Already sent a message in this turn. Do not send another."
+          send_guard["claimed"] = True
+          claimed_now = True
         logger.info(
           f"Using tool {server}:{description.name} with params "
           f"{args}, {bound_kwargs}"
         )
-        result = await server.call_tool(context, **bound_kwargs)
+        try:
+          result = await server.call_tool(context, **bound_kwargs)
+        except BaseException:
+          if claimed_now and send_guard is not None:
+            send_guard["claimed"] = False
+          raise
+        if claimed_now and send_guard is not None and not is_send_event_accepted(result):
+          send_guard["claimed"] = False
         if not result:
           return "Nothing"
       except asyncio.CancelledError:
@@ -873,7 +907,11 @@ class OpenAIBot(AiBot):
       ):
         save_context.append(text)
 
-    if isinstance(result.final_output, str) and result.final_output.strip():
+    if (
+      isinstance(result.final_output, str)
+      and result.final_output.strip()
+      and not is_send_event_accepted(result.final_output)
+    ):
       save_context.append(result.final_output.strip())
     return save_context
 

@@ -44,11 +44,26 @@ class Config(ConfigModel):
           "If nothing interesting happened in the last 20 seconds, stay silent and do not call send_event."
         )
 
+      class Director(ConfigModel):
+        enabled: bool = True
+        only_when_online: bool = True
+        high_debounce_seconds: float = 1.2
+        normal_debounce_seconds: float = 2.5
+        min_normal_check_interval_seconds: float = 8.0
+        min_new_events_for_normal: int = 2
+        min_gap_seconds: int = 5
+        medium_max_sov: float = 0.18
+        low_max_sov: float = 0.12
+        unanswered_question_defer_seconds: float = 7.0
+        fast_wave_enabled: bool = True
+        user_spam_cooldown_seconds: int = 60
+
       impl: EventProvider
       match_regex: str
       instruction: str
       cooldown: int = 30
       spontaneous: Spontaneous = Field(default_factory=Spontaneous)
+      director: Director = Field(default_factory=Director)
 
     class Compacter(ConfigModel):
       impl: EventProvider
@@ -191,6 +206,7 @@ class Config(ConfigModel):
       frame_descriptor: Params
       audio_descriptor: Params
       addressing_detector: Params
+      chatter_director: Params | None = None
       memory_consolidator: Params | None = None
 
     class Extractor(ConfigModel):

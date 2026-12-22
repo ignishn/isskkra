@@ -48,6 +48,7 @@ class SendEventToolServer(ToolServer):
   ) -> None:
     try:
       await asyncio.sleep(delay)
+      event.timestamp = datetime.now()
       bus.publish(event)
       logger.info(f"Published delayed event {event_key} after {delay:.1f}s")
     except asyncio.CancelledError:
